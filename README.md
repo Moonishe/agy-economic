@@ -89,7 +89,6 @@ npm test
 
 ---
 
-## Лицензия и благодарности
+## Лицензия
 
-Распространяется под лицензией **MIT** ([LICENSE](./LICENSE)).  
-Основано и развито на базе MIT-проектов [agy-fast](https://github.com/agy-fast) и инструментов [Tamat21](https://github.com/Tamat21) (`antigravity-codemode`, `antigravity-read-guard-lite`, `antigravity-lean-coding`, `antigravity-ast-grep`, `antigravity-lean-review`).
+Распространяется под лицензией **MIT** ([LICENSE](./LICENSE)).
