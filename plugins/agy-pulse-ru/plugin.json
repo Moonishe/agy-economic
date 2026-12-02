@@ -1,0 +1,9 @@
+{
+  "name": "agy-pulse-ru",
+  "displayName": "Antigravity Pulse RU Patch",
+  "version": "1.0.0",
+  "description": "Русская локализация (RU ⇄ EN) для Antigravity Pulse и авто-патч распакованного preload.js.",
+  "suggestedPrompts": [
+    "Применить русский патч для Antigravity Pulse"
+  ]
+}

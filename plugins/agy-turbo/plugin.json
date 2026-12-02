@@ -1,0 +1,13 @@
+{
+  "name": "agy-turbo",
+  "displayName": "AGY Turbo (Code Mode + Read Guard + Lean Coding)",
+  "version": "1.2.0",
+  "description": "Unified token & latency suite for Google Antigravity: QuickJS WASM Code Mode REPL with plugin-aware lazy MCP gateway and distill(), fast Node PreToolUse read_file guard, and conflict-free Lean Coding discipline.",
+  "logo": "assets/logo.svg",
+  "repository": "https://github.com/Moonishe/agy-economic",
+  "suggestedPrompts": [
+    "Search across src, update all matching callers, and run the targeted test in one Code Mode step",
+    "Distill a large JSON or log file in Code Mode returning schema, counts, samples, and all errors",
+    "Search available lazy MCP tools and show their TypeScript signatures"
+  ]
+}

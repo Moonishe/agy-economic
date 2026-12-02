@@ -1,0 +1,287 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+	CallToolRequestSchema,
+	ListToolsRequestSchema,
+	RootsListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { McpBridge } from "./mcp-bridge.mjs";
+import { CodeModeRunner } from "./sandbox.mjs";
+import { ToolSearchEngine } from "./search.mjs";
+import { buildLocalTools, execRunQuiet } from "./tools-local.mjs";
+
+const EXECUTE_DESCRIPTION = [
+	"Run multi-step JavaScript inside a sandboxed Pi 1.0 QuickJS WASM VM with Claude Code `$` shell and file ergonomics.",
+	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences).",
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}`.',
+	"Globals: `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
+	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
+	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash, 175s default), distill(data, opts?), bash(cmd, opts?), pwsh(cmd, opts?), python(code, opts?)/py(...),",
+	"tools.<name>(args), ALL_TOOLS, searchTools(q, opts?), describeTool(name), describeNamespace(ns),",
+	"text(val), image(val), console.*, exit(), store(k, v)/load(k),",
+	"mcp.{listServers,connect,disconnect,call,listResources,readResource}.",
+	"All file/shell/mcp globals are async (always await). Only text()/console.* or returned output reaches context.",
+].join(" ");
+
+const SEARCH_DESCRIPTION = [
+	"Zero-spawn BM25 search across local Code Mode helpers and all cached/enabled Antigravity plugin MCP tools",
+	"(from mcp_config.json, enabled plugins/*/mcp_config.json, cached Antigravity schemas, and codemode-mcp.json).",
+	"Returns TypeScript signatures and usage examples without loading schemas into the main prompt.",
+].join(" ");
+
+const RUN_QUIET_DESCRIPTION =
+	"Run a 10-175s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops.";
+
+let currentRoots = [];
+let defaultCwd = process.cwd();
+
+function applyRootsList(roots) {
+	if (!Array.isArray(roots) || roots.length === 0) return;
+	const resolved = [];
+	for (const root of roots) {
+		if (!root?.uri || !/^file:/i.test(root.uri)) continue;
+		try {
+			const fsPath = fileURLToPath(root.uri);
+			if (fs.existsSync(fsPath)) {
+				resolved.push({ uri: root.uri, name: root.name, path: fsPath });
+			}
+		} catch {
+			// Ignore malformed URI
+		}
+	}
+	if (resolved.length > 0) {
+		currentRoots = resolved.map(({ uri, name }) => ({ uri, ...(name ? { name } : {}) }));
+		defaultCwd = resolved[0].path;
+	}
+}
+
+const mcpBridge = new McpBridge({
+	getRoots: () => currentRoots,
+});
+const { specs: localSpecs } = buildLocalTools(() => defaultCwd);
+const searchEngine = new ToolSearchEngine({ localSpecs, mcpBridge });
+const runner = new CodeModeRunner({
+	mcpBridge,
+	searchEngine,
+	getDefaultCwd: () => defaultCwd,
+});
+
+const server = new Server(
+	{ name: "agy-turbo-repl", version: "1.1.0" },
+	{ capabilities: { tools: {} } },
+);
+
+async function refreshClientRoots() {
+	try {
+		const caps = server.getClientCapabilities();
+		if (!caps?.roots) return;
+		const res = await server.listRoots(undefined, { timeout: 1000 });
+		applyRootsList(res?.roots);
+	} catch {
+		// Non-fatal if client doesn't answer roots/list within 1s
+	}
+}
+
+server.oninitialized = () => {
+	void refreshClientRoots();
+};
+
+server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
+	void refreshClientRoots();
+});
+
+server.setRequestHandler(ListToolsRequestSchema, async () => ({
+	tools: [
+		{
+			name: "execute",
+			description: EXECUTE_DESCRIPTION,
+			inputSchema: {
+				type: "object",
+				properties: {
+					code: {
+						type: "string",
+						description: "Raw JavaScript script body (top-level await and return supported; no markdown fences).",
+					},
+					cwd: {
+						type: "string",
+						description: "Working directory override (defaults to active workspace root).",
+					},
+					timeoutMs: {
+						type: "integer",
+						minimum: 100,
+						maximum: 300000,
+						description: "Execution deadline in ms (default 60000, max 300000).",
+					},
+					maxOutputChars: {
+						type: "integer",
+						minimum: 120,
+						maximum: 24000,
+						description: "Max inline characters before overflowing to a temp file (default 8000).",
+					},
+				},
+				required: ["code"],
+			},
+		},
+		{
+			name: "search_tools",
+			description: SEARCH_DESCRIPTION,
+			inputSchema: {
+				type: "object",
+				properties: {
+					query: {
+						type: "string",
+						description: "Keyword or natural-language query (omit or empty to list tools).",
+					},
+					namespace: {
+						type: "string",
+						description: "Optional namespace or MCP server filter (e.g., fs, shell, mcp, codemode, context7).",
+					},
+					detail: {
+						type: "string",
+						enum: ["summary", "signatures", "full"],
+						description: "Output detail level (default: signatures).",
+					},
+					limit: {
+						type: "integer",
+						minimum: 1,
+						maximum: 100,
+						description: "Maximum tools to return (default: 15).",
+					},
+				},
+			},
+		},
+		{
+			name: "run_quiet",
+			description: RUN_QUIET_DESCRIPTION,
+			inputSchema: {
+				type: "object",
+				properties: {
+					command: { type: "string", description: "Shell command (PowerShell or Bash auto-detected)." },
+					cwd: { type: "string", description: "Working directory override." },
+					timeoutMs: { type: "integer", minimum: 1000, maximum: 300000, description: "Timeout in ms (default 175000)." },
+					shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
+					maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
+				},
+				required: ["command"],
+			},
+		},
+	],
+}));
+
+server.setRequestHandler(CallToolRequestSchema, async (request) => {
+	const { name, arguments: args = {} } = request.params;
+
+	if (name === "search_tools") {
+		try {
+			const report = searchEngine.formatSearchReport({
+				query: typeof args.query === "string" ? args.query : "",
+				namespace: typeof args.namespace === "string" ? args.namespace : undefined,
+				detail: typeof args.detail === "string" ? args.detail : "signatures",
+				limit: args.limit,
+			});
+			return { content: [{ type: "text", text: report }] };
+		} catch (error) {
+			return {
+				content: [{ type: "text", text: `search_tools error: ${error.message}` }],
+				isError: true,
+			};
+		}
+	}
+
+	if (name === "execute") {
+		if (typeof args.code !== "string" || args.code.trim() === "") {
+			return {
+				content: [{ type: "text", text: "execute requires a non-empty `code` JavaScript string." }],
+				isError: true,
+			};
+		}
+		if (defaultCwd === process.cwd() && currentRoots.length === 0) {
+			await refreshClientRoots();
+		}
+		const runRes = await runner.execute({
+			code: args.code,
+			cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
+			timeoutMs: args.timeoutMs,
+			maxOutputChars: args.maxOutputChars,
+		});
+		const content = [{ type: "text", text: runRes.text }];
+		for (const img of runRes.images) {
+			content.push({ type: "image", data: img.data, mimeType: img.mimeType });
+		}
+		return {
+			content,
+			...(runRes.isError ? { isError: true } : {}),
+		};
+	}
+
+	if (name === "run_quiet") {
+		if (typeof args.command !== "string" || args.command.trim() === "") {
+			return {
+				content: [{ type: "text", text: "run_quiet requires a non-empty `command` string." }],
+				isError: true,
+			};
+		}
+		if (defaultCwd === process.cwd() && currentRoots.length === 0) {
+			await refreshClientRoots();
+		}
+		try {
+			const res = await execRunQuiet(defaultCwd, {
+				command: args.command,
+				cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
+				timeoutMs: args.timeoutMs,
+				shell: args.shell,
+				maxLines: args.maxLines,
+			});
+			return {
+				content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
+				...(res.ok ? {} : { isError: true }),
+			};
+		} catch (error) {
+			return {
+				content: [{ type: "text", text: `run_quiet error: ${error.message}` }],
+				isError: true,
+			};
+		}
+	}
+
+	return {
+		content: [{ type: "text", text: `Unknown tool: ${name}` }],
+		isError: true,
+	};
+});
+
+let shuttingDown = false;
+async function shutdown(exitCode = 0) {
+	if (shuttingDown) return;
+	shuttingDown = true;
+	const failsafe = setTimeout(() => process.exit(exitCode), 300);
+	failsafe.unref();
+	await mcpBridge.disconnectAll().catch(() => {});
+	await server.close().catch(() => {});
+	process.exit(exitCode);
+}
+
+process.stdout.on("error", (err) => {
+	if (
+		shuttingDown ||
+		err.code === "EPIPE" ||
+		err.code === "EOF" ||
+		err.code === "ECONNRESET" ||
+		err.code === "ERR_STREAM_DESTROYED"
+	) {
+		void shutdown(0);
+	}
+});
+process.on("SIGINT", () => void shutdown(0));
+process.on("SIGTERM", () => void shutdown(0));
+if (process.platform === "win32") {
+	process.on("SIGBREAK", () => void shutdown(0));
+}
+process.stdin.on("end", () => void shutdown(0));
+
+const transport = new StdioServerTransport();
+await server.connect(transport);

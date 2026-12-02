@@ -1,0 +1,20 @@
+{
+  "name": "agy-turbo",
+  "version": "1.1.0",
+  "description": "Unified Code Mode REPL, PreToolUse Read Guard, and Lean Coding plugin for Google Antigravity.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node test/verify-all.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-codemode": "^1.6.0",
+    "@earendil-works/pi-mcp": "^1.6.0",
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  }
+}

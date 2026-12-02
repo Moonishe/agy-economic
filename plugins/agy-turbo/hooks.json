@@ -1,0 +1,42 @@
+{
+  "agy-turbo-read-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/read-guard.mjs",
+            "timeout": 3
+          }
+        ]
+      },
+      {
+        "matcher": "mcp_agy-fast_fast_apply_edits",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/apply-edits-guard.mjs",
+            "timeout": 2
+          }
+        ]
+      }
+    ]
+  },
+  "agy-turbo-context-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-guard.mjs",
+        "timeout": 2
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/context-guard.mjs",
+        "timeout": 2
+      }
+    ]
+  }
+}

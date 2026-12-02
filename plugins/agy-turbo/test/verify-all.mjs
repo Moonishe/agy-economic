@@ -1,0 +1,508 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
+import { McpBridge } from "../src/mcp-bridge.mjs";
+import { CodeModeRunner } from "../src/sandbox.mjs";
+import { ToolSearchEngine } from "../src/search.mjs";
+import { buildLocalTools } from "../src/tools-local.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const pluginRoot = path.resolve(__dirname, "..");
+const hookScript = path.join(pluginRoot, "hooks", "read-guard.mjs");
+const contextHookScript = path.join(pluginRoot, "hooks", "context-guard.mjs");
+
+function runHook(stdinText, extraEnv = {}) {
+	const env = { ...process.env };
+	for (const k of [
+		"READ_GUARD_DISABLED",
+		"READ_GUARD_CAP_LINES",
+		"READ_GUARD_TRIGGER_LINES",
+		"READ_GUARD_MIN_BYTES",
+		"READ_GUARD_DENSE_BYTES",
+	]) {
+		delete env[k];
+	}
+	Object.assign(env, extraEnv);
+	return spawnSync(process.execPath, [hookScript], {
+		input: stdinText,
+		encoding: "utf8",
+		cwd: pluginRoot,
+		env,
+		timeout: 5000,
+	});
+}
+
+function runContextGuard(stdinText, extraEnv = {}) {
+	const env = { ...process.env };
+	for (const k of [
+		"CONTEXT_GUARD_DISABLED",
+		"CONTEXT_GUARD_MIN_STEPS",
+		"CONTEXT_GUARD_WARN_1",
+		"CONTEXT_GUARD_WARN_2",
+		"CONTEXT_GUARD_STATE_FILE",
+	]) {
+		delete env[k];
+	}
+	Object.assign(env, extraEnv);
+	return spawnSync(process.execPath, [contextHookScript], {
+		input: stdinText,
+		encoding: "utf8",
+		cwd: pluginRoot,
+		env,
+		timeout: 5000,
+	});
+}
+
+const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-turbo-test-"));
+const workDir = path.join(tmpRoot, "workspace");
+await fsp.mkdir(path.join(workDir, "src"), { recursive: true });
+
+// Mock plugin MCP discovery directory
+const mockPluginsRoot = path.join(tmpRoot, "plugins");
+const samplePluginDir = path.join(mockPluginsRoot, "sample-plugin");
+await fsp.mkdir(samplePluginDir, { recursive: true });
+await fsp.writeFile(
+	path.join(samplePluginDir, "plugin.json"),
+	JSON.stringify({ name: "sample-plugin" }),
+	"utf8",
+);
+await fsp.writeFile(
+	path.join(pluginRoot, "test", "mock-mcp-copy.mjs"),
+	await fsp.readFile(path.join(pluginRoot, "test", "mock-mcp.mjs"), "utf8"),
+	"utf8",
+);
+await fsp.copyFile(
+	path.join(pluginRoot, "test", "mock-mcp.mjs"),
+	path.join(samplePluginDir, "plugin-srv.mjs"),
+);
+await fsp.unlink(path.join(pluginRoot, "test", "mock-mcp-copy.mjs")).catch(() => {});
+
+// Put a symlink/junction to node_modules in samplePluginDir so plugin-srv.mjs resolves @modelcontextprotocol/sdk
+await fsp.symlink(
+	path.join(pluginRoot, "node_modules"),
+	path.join(samplePluginDir, "node_modules"),
+	"junction",
+);
+
+await fsp.writeFile(
+	path.join(samplePluginDir, "mcp_config.json"),
+	JSON.stringify({
+		mcpServers: {
+			sample: {
+				command: process.execPath,
+				args: ["${PLUGIN_ROOT}/plugin-srv.mjs"],
+			},
+		},
+	}),
+	"utf8",
+);
+
+const disabledPluginDir = path.join(mockPluginsRoot, "off-plugin");
+await fsp.mkdir(disabledPluginDir, { recursive: true });
+await fsp.writeFile(
+	path.join(disabledPluginDir, "mcp_config.json"),
+	JSON.stringify({
+		mcpServers: {
+			off: { command: process.execPath, args: ["${PLUGIN_ROOT}/nope.mjs"] },
+		},
+	}),
+	"utf8",
+);
+const mockUserConfigPath = path.join(tmpRoot, "config.json");
+await fsp.writeFile(
+	mockUserConfigPath,
+	JSON.stringify({ plugins: { "off-plugin": { enabled: false } } }),
+	"utf8",
+);
+
+const mockCacheRoot = path.join(tmpRoot, "mcp-cache");
+const sampleCacheDir = path.join(mockCacheRoot, "sample-plugin_sample");
+await fsp.mkdir(sampleCacheDir, { recursive: true });
+await fsp.writeFile(
+	path.join(sampleCacheDir, "echo.json"),
+	JSON.stringify({
+		name: "echo",
+		description: "Echo from plugin MCP server.",
+		inputSchema: { type: "object", properties: { message: { type: "string" } }, required: ["message"] },
+	}),
+	"utf8",
+);
+
+const results = [];
+async function test(name, fn) {
+	const t0 = Date.now();
+	try {
+		await fn();
+		results.push({ name, ok: true, ms: Date.now() - t0 });
+		console.log(`PASS ${name} (${Date.now() - t0}ms)`);
+	} catch (error) {
+		results.push({ name, ok: false, ms: Date.now() - t0, error });
+		console.error(`FAIL ${name}: ${error.stack || error.message}`);
+	}
+}
+
+const bridge = new McpBridge({
+	configSources: [],
+	pluginsRoot: mockPluginsRoot,
+	userConfigPath: mockUserConfigPath,
+	cacheDir: mockCacheRoot,
+});
+const { specs: localSpecs } = buildLocalTools(() => workDir);
+const searchEngine = new ToolSearchEngine({ localSpecs, mcpBridge: bridge });
+const runner = new CodeModeRunner({
+	mcpBridge: bridge,
+	searchEngine,
+	getDefaultCwd: () => workDir,
+});
+
+try {
+	await test("1. File helpers (write, read, readJson, edit, ls, glob, grep)", async () => {
+		const res = await runner.execute({
+			code: `
+				await write("src/config.ts", "export const retryPolicy = {\\n  maxAttempts: 3,\\n};\\n");
+				await write({ path: "src/meta.json", content: JSON.stringify({ name: "demo", ver: 1 }) });
+				const raw = await read("src/config.ts");
+				const line2 = await read("src/config.ts", { startLine: 2, endLine: 2 });
+				const meta = await readJson("src/meta.json");
+				const e1 = await edit("src/config.ts", "maxAttempts: 3", "maxAttempts: 5");
+				const entries = await ls("src");
+				const globbed = await glob("**/*.ts");
+				const grepped = await grep("maxAttempts", { path: "src" });
+				return { rawHas3: raw.includes("3"), line2: line2.trim(), meta, e1: e1.replacements, entries: entries.map(x => x.name), globbed, totalMatches: grepped.totalMatches };
+			`,
+		});
+		assert.equal(res.isError, false, res.text);
+		const data = JSON.parse(res.text.slice(res.text.indexOf("{")));
+		assert.equal(data.rawHas3, true);
+		assert.equal(data.line2, "maxAttempts: 3,");
+		assert.deepEqual(data.meta, { name: "demo", ver: 1 });
+		assert.equal(data.e1, 1);
+		assert.deepEqual(data.entries, ["config.ts", "meta.json"]);
+		assert.deepEqual(data.globbed, ["src/config.ts"]);
+		assert.equal(data.totalMatches, 1);
+	});
+
+	await test("2. Lazy $ template avoids double-execution across async ticks + UTF-8 PowerShell & Python", async () => {
+		const res = await runner.execute({
+			code: `
+				await write("src/counter.txt", "");
+				const cmd = $\`printf 'x' >> src/counter.txt\`;
+				await ls("src");
+				await cmd.nothrow();
+				const countTxt = await read("src/counter.txt");
+				const py = await python(String.raw\`
+import json, sys
+print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
+\`, { args: ["Привет — №1"] });
+				return { countLen: countTxt.length, py: JSON.parse(py.stdout) };
+			`,
+		});
+		assert.equal(res.isError, false, res.text);
+		const data = JSON.parse(res.text.slice(res.text.indexOf("{")));
+		assert.equal(data.countLen, 1, "Expected lazy $ command to execute only once!");
+		assert.equal(data.py.arg, "Привет — №1");
+	});
+
+	await test("3. Built-in distill() summarizes JSON arrays and multi-line logs with 100% of errors", async () => {
+		const res = await runner.execute({
+			code: `
+				const items = Array.from({ length: 50 }, (_, i) => ({
+					id: i + 1,
+					ok: i !== 17,
+					...(i === 17 ? { error: "Database timeout on row 18" } : {}),
+				}));
+				const jsonSummary = await distill(items);
+				const logText = ["INFO boot", "INFO step 1", "ERROR failed to bind port 8080", "INFO cleanup"].join("\\n");
+				const logSummary = await distill(logText);
+				return { jsonSummary, logSummary };
+			`,
+		});
+		assert.equal(res.isError, false, res.text);
+		const data = JSON.parse(res.text.slice(res.text.indexOf("{")));
+		assert.equal(data.jsonSummary.totalCount, 50);
+		assert.equal(data.jsonSummary.sample.length, 3);
+		assert.equal(data.jsonSummary.errorCount, 1);
+		assert.equal(data.logSummary.totalLines, 4);
+		assert.equal(data.logSummary.errorCount, 1);
+		assert.match(data.logSummary.errors[0], /ERROR failed to bind port 8080/);
+	});
+
+	await test("4. Plugin-aware McpBridge discovers enabled plugins, expands ${PLUGIN_ROOT}, skips disabled, and supports short aliases", async () => {
+		const servers = bridge.listServers();
+		assert.ok(servers.some((s) => s.name === "sample-plugin_sample" && s.configured === true));
+		assert.ok(!servers.some((s) => s.name.includes("off-plugin")), "Disabled plugin must be skipped");
+
+		const sig = searchEngine.describeTool("sample.echo");
+		assert.ok(sig?.callExample.includes('"sample"'), `Unexpected callExample: ${sig?.callExample}`);
+
+		const res = await runner.execute({
+			code: `
+				const echoed = await mcp.call("sample", "echo", { message: "via-short-alias" });
+				const added = await mcp.call("sample-plugin_sample", "add", { a: 20, b: 22 });
+				await mcp.disconnect("sample");
+				return { echoed, added };
+			`,
+		});
+		assert.equal(res.isError, false, res.text);
+		const data = JSON.parse(res.text.slice(res.text.indexOf("{")));
+		assert.equal(data.echoed, "echo:via-short-alias");
+		assert.deepEqual(data.added, { sum: 42 });
+	});
+
+	await test("5. Full E2E MCP Stdio Server (src/server.mjs) handshake + execute + search_tools", async () => {
+		const client = new McpClient({
+			name: "verify-harness",
+			version: "1.1.0",
+			roots: [{ uri: pathToFileURL(workDir).href, name: "workspace" }],
+		});
+		const transport = new StdioTransport({
+			command: process.execPath,
+			args: [path.join(pluginRoot, "src", "server.mjs")],
+			cwd: pluginRoot,
+			stderr: "pipe",
+		});
+		try {
+			await client.connect(transport);
+			const tools = await client.listTools();
+			assert.deepEqual(tools.map((t) => t.name).sort(), ["execute", "run_quiet", "search_tools"]);
+			const searchRes = await client.callTool("search_tools", { query: "distill", limit: 3 });
+			assert.match(searchRes.content[0].text, /distill/);
+			const quietRes = await client.callTool("run_quiet", { command: "node -v" });
+			const quietJson = JSON.parse(quietRes.content[0].text);
+			assert.equal(quietJson.ok, true);
+			assert.match(quietJson.summary[0], /^v\d+/);
+		} finally {
+			await client.close();
+		}
+	});
+
+	await test("6. PreToolUse Read Guard (Node.js) caps large text & SVG & dense files, respects ranges/exemptions/file://, and fails open", async () => {
+		const bigTxt = path.join(workDir, "huge.txt");
+		await fsp.writeFile(bigTxt, Array.from({ length: 400 }, (_, i) => `${i}: ${"x".repeat(50)}\n`).join(""), "utf8");
+
+		// Unbounded large text -> capped 1..250
+		const r1 = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt } } }));
+		assert.equal(r1.status, 0);
+		assert.deepEqual(JSON.parse(r1.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 250 } });
+
+		// file:// URI + large .svg -> capped 1..250
+		const bigSvg = path.join(workDir, "diagram.svg");
+		await fsp.writeFile(bigSvg, `<svg>\n${Array.from({ length: 350 }, () => `<path d="${"M0 0 ".repeat(15)}"/>\n`).join("")}</svg>`, "utf8");
+		const rSvg = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: pathToFileURL(bigSvg).href } } }));
+		assert.deepEqual(JSON.parse(rSvg.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 250 } });
+
+		// Dense multi-line file (>32 KiB, 80 lines) -> proportionally capped
+		const denseJson = path.join(workDir, "dense.json");
+		await fsp.writeFile(denseJson, Array.from({ length: 80 }, () => `${"a".repeat(600)}\n`).join(""), "utf8");
+		const rDense = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: "dense.json" } }, workspacePaths: [workDir] }));
+		const parsedDense = JSON.parse(rDense.stdout);
+		assert.equal(parsedDense.decision, "allow");
+		assert.ok(parsedDense.overwrite.EndLine >= 10 && parsedDense.overwrite.EndLine < 80);
+
+		// Explicit StartLine -> untouched allow
+		const rExplicit = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 50, EndLine: 120 } } }));
+		assert.deepEqual(JSON.parse(rExplicit.stdout), { decision: "allow" });
+
+		// Exempt SKILL.md & binary PNG & malformed JSON -> allow
+		const skillDoc = path.join(workDir, "SKILL.md");
+		await fsp.writeFile(skillDoc, Array.from({ length: 400 }, () => `${"y".repeat(50)}\n`).join(""), "utf8");
+		assert.deepEqual(JSON.parse(runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: skillDoc } } })).stdout), { decision: "allow" });
+		assert.deepEqual(JSON.parse(runHook("{malformed-json").stdout), { decision: "allow" });
+	});
+
+	await test("7. PreInvocation Context Guard emits zero-token UI warnings at 160K & 280K, deduplicates, and fails open", async () => {
+		const stateFile = path.join(tmpRoot, "ctx-guard-state.json");
+		const transcriptPath = path.join(tmpRoot, "transcript.jsonl");
+		const env = { CONTEXT_GUARD_STATE_FILE: stateFile };
+		const convId = "conv-ctx-test";
+
+		// <160K -> {}
+		await fsp.writeFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 90000 })}\n`,
+			"utf8",
+		);
+		const rLow = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 20 }),
+			env,
+		);
+		assert.equal(rLow.status, 0);
+		assert.deepEqual(JSON.parse(rLow.stdout), {});
+
+		// 170K -> fires level 1 with systemMessage: "" + metadata.user_markdown
+		await fsp.appendFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 165000 })}\n`,
+			"utf8",
+		);
+		const rWarn1 = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 20 }),
+			env,
+		);
+		assert.equal(rWarn1.status, 0);
+		const out1 = JSON.parse(rWarn1.stdout);
+		assert.equal(out1.injectSteps[0].systemMessage.systemMessage, "");
+		assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /170K/);
+		assert.match(out1.injectSteps[0].systemMessage.metadata.user_markdown, /97%/);
+
+		// 190K same conversationId -> deduplicated -> {}
+		await fsp.appendFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 4000, cache_read_tokens: 186000 })}\n`,
+			"utf8",
+		);
+		const rDup = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 22 }),
+			env,
+		);
+		assert.deepEqual(JSON.parse(rDup.stdout), {});
+
+		// 290K -> fires level 2 once
+		await fsp.appendFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 6000, cache_read_tokens: 284000 })}\n`,
+			"utf8",
+		);
+		const rWarn2 = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 30 }),
+			env,
+		);
+		const out2 = JSON.parse(rWarn2.stdout);
+		assert.equal(out2.injectSteps[0].systemMessage.systemMessage, "");
+		assert.match(out2.injectSteps[0].systemMessage.metadata.user_markdown, /290K/);
+
+		// Sudden KV-cache collapse on separate conversation (>=50K & <30% cache) -> fires collapse banner once per 10 steps
+		const convCollapse = "conv-collapse-test";
+		const collapseTranscript = path.join(tmpRoot, "collapse.jsonl");
+		await fsp.writeFile(
+			collapseTranscript,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", model: "gemini-4-carbon-medium", input_tokens: 60000, cache_read_tokens: 0 })}\n`,
+			"utf8",
+		);
+		const rCol1 = runContextGuard(
+			JSON.stringify({ conversationId: convCollapse, transcriptPath: collapseTranscript, initialNumSteps: 14 }),
+			env,
+		);
+		const outCol = JSON.parse(rCol1.stdout);
+		assert.equal(outCol.injectSteps[0].systemMessage.systemMessage, "");
+		assert.match(outCol.injectSteps[0].systemMessage.metadata.user_markdown, /0%/);
+		assert.match(outCol.injectSteps[0].systemMessage.metadata.user_markdown, /60K/);
+
+		// Throttled on next step (step 16)
+		assert.deepEqual(
+			JSON.parse(runContextGuard(JSON.stringify({ conversationId: convCollapse, transcriptPath: collapseTranscript, initialNumSteps: 16 }), env).stdout),
+			{},
+		);
+
+		// SessionStart emits zero-token Turbo Monitor pill for main chats, {} for subagents
+		const rSessMain = runContextGuard(JSON.stringify({ hookEventName: "SessionStart", conversationId: convId }), env);
+		const outSess = JSON.parse(rSessMain.stdout);
+		assert.equal(outSess.injectSteps[0].systemMessage.systemMessage, "");
+		assert.match(outSess.injectSteps[0].systemMessage.metadata.user_markdown, /sidecar:\/\/agy-turbo\/turbo_monitor\//);
+		assert.deepEqual(
+			JSON.parse(runContextGuard(JSON.stringify({ hookEventName: "SessionStart", isSubagent: true }), env).stdout),
+			{},
+		);
+
+		// Missing transcript & malformed stdin -> fail open {}
+		assert.deepEqual(
+			JSON.parse(runContextGuard(JSON.stringify({ conversationId: convId, transcriptPath: path.join(tmpRoot, "missing.jsonl"), initialNumSteps: 25 }), env).stdout),
+			{},
+		);
+		assert.deepEqual(JSON.parse(runContextGuard("{broken-json", env).stdout), {});
+	});
+
+	await test("8. apply-edits-guard, pwsh-aware runQuiet, rg --json grep(contextLines), and astExtract (Rust #[attr] + Svelte)", async () => {
+		const runApplyGuard = (stdinText) =>
+			spawnSync(process.execPath, [path.join(pluginRoot, "hooks", "apply-edits-guard.mjs")], {
+				input: stdinText,
+				encoding: "utf8",
+			});
+
+		// >=2 edits without bestEffort -> auto-enable bestEffort: true
+		const ag1 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }, { path: "b" }] } } })).stdout);
+		assert.deepEqual(ag1, { decision: "allow", overwrite: { bestEffort: true } });
+		// 1 edit or explicit bestEffort: false -> untouched allow
+		const ag2 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }] } } })).stdout);
+		assert.deepEqual(ag2, { decision: "allow" });
+		const ag3 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }, { path: "b" }], bestEffort: false } } })).stdout);
+		assert.deepEqual(ag3, { decision: "allow" });
+
+		// Write fixture Rust + Svelte files into workDir
+		const rsFile = path.join(workDir, "sample.rs");
+		await fsp.writeFile(
+			rsFile,
+			[
+				"/// Doc comment",
+				"#[tauri::command]",
+				"pub fn greet(name: &str) -> String {",
+				'    format!("hi {name}")',
+				"}",
+				"",
+				"struct Foo;",
+				"impl Foo {",
+				"    /// Ctor doc",
+				"    pub fn new() -> Self { Foo }",
+				"}",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+		const svelteFile = path.join(workDir, "Comp.svelte");
+		await fsp.writeFile(
+			svelteFile,
+			[
+				"<!-- header -->",
+				'<script lang="ts">',
+				"  function renderLabel(x: number): string {",
+				'    return "val:" + x;',
+				"  }",
+				"</script>",
+				"<div>{renderLabel(1)}</div>",
+				"",
+			].join("\n"),
+			"utf8",
+		);
+
+		const res = await runner.execute({
+			code: `
+				const g = await grep("greet", { path: "sample.rs", contextLines: 1 });
+				const rd = await read("sample.rs", { startLine: 1, endLine: 3, lineNumbers: true });
+				const rsEx = await astExtract("sample.rs", ["greet", "Foo::new"]);
+				const svEx = await astExtract("Comp.svelte", ["renderLabel"]);
+				const q = await runQuiet(${process.platform === "win32" ? `'$env:OS; Write-Host "pwsh-ok"'` : `'echo "bash-ok"'`});
+				return { g, rd, rsEx, svEx, q };
+			`,
+		});
+		assert.equal(res.isError, false, res.text);
+		const out = JSON.parse(res.text.slice(res.text.indexOf("{")));
+		assert.equal(out.g.totalMatches, 1);
+		assert.ok(out.g.matches[0].before.some((l) => l.includes("#[tauri::command]")));
+		assert.ok(out.g.matches[0].after.some((l) => l.includes("format!")));
+		assert.ok(out.rd.startsWith("L1: /// Doc comment"));
+		assert.equal(out.rsEx.matches.length, 2);
+		assert.ok(out.rsEx.matches[0].code.includes("#[tauri::command]"));
+		assert.ok(out.rsEx.matches[0].code.includes("/// Doc comment"));
+		assert.equal(out.rsEx.matches[1].qualifiedName, "Foo::new");
+		assert.ok(out.rsEx.matches[1].code.includes("/// Ctor doc"));
+		assert.equal(out.svEx.matches.length, 1);
+		assert.equal(out.svEx.matches[0].startLine, 3);
+		assert.ok(out.svEx.matches[0].code.includes("L3:   function renderLabel"));
+		assert.equal(out.q.ok, true);
+		if (process.platform === "win32") {
+			assert.equal(out.q.shellUsed, "pwsh");
+			assert.ok(out.q.summary.some((l) => l.includes("pwsh-ok")));
+		}
+	});
+} finally {
+	await bridge.disconnectAll();
+	await fsp.rm(tmpRoot, { recursive: true, force: true });
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(`\nSummary: ${results.length - failed.length}/${results.length} passed`);
+if (failed.length > 0) process.exit(1);

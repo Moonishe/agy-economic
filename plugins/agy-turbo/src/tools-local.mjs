@@ -1,0 +1,1805 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+const DEFAULT_READ_MAX_BYTES = 512 * 1024;
+const MAX_SHELL_OUTPUT_BYTES = 1024 * 1024;
+const HALF_SHELL_OUTPUT_BYTES = 512 * 1024;
+const DEFAULT_SHELL_TIMEOUT_MS = 60_000;
+const DEFAULT_GLOB_LIMIT = 500;
+const DEFAULT_GREP_LIMIT = 200;
+
+const CATASTROPHIC_RX =
+	/(?:Remove-Item|ri|rm|del|rd|rmdir)\s+[^\n;|]*(?:-Recurse|-r|\/s)[^\n;|]*\s+["']?(?:[A-Za-z]:\\(?:Windows|Users(?:\\[^\\/\s"';|]+)?)?|\/(?:home(?:\/[^/\s"';|]+)?)?|~\/?)["']?\s*(?:$|[;|])/i;
+
+const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build"]);
+
+function isPlainObject(value) {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function resolvePath(cwd, targetPath) {
+	if (typeof targetPath !== "string" || targetPath.trim() === "") {
+		throw new Error("Expected a non-empty file or directory path");
+	}
+	const trimmed = targetPath.trim();
+	const expanded =
+		trimmed === "~" || trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+			? path.join(os.homedir(), trimmed.slice(1))
+			: trimmed;
+	return path.resolve(cwd || process.cwd(), expanded);
+}
+
+function toPosixRel(baseDir, fullPath) {
+	return path.relative(baseDir, fullPath).split(path.sep).join("/");
+}
+
+let cachedRgPath;
+function findRgBinary() {
+	if (cachedRgPath !== undefined) return cachedRgPath;
+	const home = os.homedir();
+	const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+	const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+
+	for (const dir of pathDirs) {
+		const candidate = path.join(dir, exeName);
+		if (fs.existsSync(candidate)) {
+			cachedRgPath = candidate;
+			return cachedRgPath;
+		}
+	}
+
+	const extraCandidates =
+		process.platform === "win32"
+			? [
+					path.join(home, "AppData", "Local", "Programs", "Antigravity", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+					path.join(home, "AppData", "Local", "Programs", "ZCode", "resources", "tools", "ripgrep", "rg.exe"),
+					path.join(home, "AppData", "Local", "Programs", "Microsoft VS Code", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+					path.join(home, "AppData", "Local", "Microsoft", "WinGet", "Links", "rg.exe"),
+					path.join(home, "scoop", "shims", "rg.exe"),
+					path.join(home, ".cargo", "bin", "rg.exe"),
+					"C:\\ProgramData\\chocolatey\\bin\\rg.exe",
+				]
+			: ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg", path.join(home, ".cargo", "bin", "rg")];
+
+	for (const candidate of extraCandidates) {
+		if (fs.existsSync(candidate)) {
+			cachedRgPath = candidate;
+			return cachedRgPath;
+		}
+	}
+
+	cachedRgPath = null;
+	return cachedRgPath;
+}
+
+const UTF8_CHILD_ENV = {
+	PYTHONUTF8: "1",
+	PYTHONIOENCODING: "utf-8",
+	LANG: "C.UTF-8",
+};
+
+let cachedBashPath;
+function findGitBash() {
+	if (cachedBashPath !== undefined) return cachedBashPath;
+	if (process.platform !== "win32") {
+		cachedBashPath = fs.existsSync("/bin/bash") ? "/bin/bash" : "bash";
+		return cachedBashPath;
+	}
+	const home = os.homedir();
+	const candidates = [
+		process.env.GIT_BASH,
+		"C:\\Program Files\\Git\\bin\\bash.exe",
+		"C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+		"C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+		path.join(home, "AppData", "Local", "Programs", "Git", "bin", "bash.exe"),
+		path.join(home, "AppData", "Local", "Programs", "Git", "usr", "bin", "bash.exe"),
+		path.join(home, "AppData", "Local", "Programs", "git", "bin", "bash.exe"),
+		path.join(home, "AppData", "Local", "Programs", "git", "usr", "bin", "bash.exe"),
+		path.join(home, "scoop", "apps", "git", "current", "bin", "bash.exe"),
+	].filter(Boolean);
+
+	for (const p of candidates) {
+		if (fs.existsSync(p)) {
+			cachedBashPath = p;
+			return cachedBashPath;
+		}
+	}
+
+	for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+		if (!dir || /\\Windows\\System32\\?$/i.test(dir) || /\\WindowsApps\\?$/i.test(dir)) continue;
+		const full = path.join(dir, "bash.exe");
+		if (fs.existsSync(full)) {
+			cachedBashPath = full;
+			return cachedBashPath;
+		}
+	}
+
+	cachedBashPath = null;
+	return cachedBashPath;
+}
+
+let cachedPwshPath;
+function findPwshBinary() {
+	if (cachedPwshPath !== undefined) return cachedPwshPath;
+	if (process.platform !== "win32") {
+		cachedPwshPath = "pwsh";
+		return cachedPwshPath;
+	}
+	for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+		if (!dir || /\\WindowsApps\\?$/i.test(dir)) continue;
+		const pwsh7 = path.join(dir, "pwsh.exe");
+		if (fs.existsSync(pwsh7)) {
+			cachedPwshPath = pwsh7;
+			return cachedPwshPath;
+		}
+	}
+	const progFilesPwsh = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+	if (fs.existsSync(progFilesPwsh)) {
+		cachedPwshPath = progFilesPwsh;
+		return cachedPwshPath;
+	}
+	cachedPwshPath = "powershell.exe";
+	return cachedPwshPath;
+}
+
+let cachedPythonPath;
+function findPythonBinary() {
+	if (cachedPythonPath !== undefined) return cachedPythonPath;
+	if (process.env.PYTHON && fs.existsSync(process.env.PYTHON)) {
+		cachedPythonPath = process.env.PYTHON;
+		return cachedPythonPath;
+	}
+	if (process.platform === "win32") {
+		const pathDirs = (process.env.PATH || "").split(path.delimiter);
+		for (const exe of ["python.exe", "python3.exe", "py.exe"]) {
+			for (const dir of pathDirs) {
+				if (!dir || /\\Microsoft\\WindowsApps\\?$/i.test(dir)) continue;
+				const full = path.join(dir, exe);
+				if (fs.existsSync(full)) {
+					cachedPythonPath = full;
+					return cachedPythonPath;
+				}
+			}
+		}
+		cachedPythonPath = "python";
+		return cachedPythonPath;
+	}
+	cachedPythonPath = "python3";
+	return cachedPythonPath;
+}
+
+function globToRegex(pattern) {
+	const normalized = pattern.replace(/\\/g, "/").replace(/^\.\//, "");
+	let regex = "^";
+	let i = 0;
+	while (i < normalized.length) {
+		const ch = normalized[i];
+		if (ch === "*") {
+			if (normalized[i + 1] === "*") {
+				if (normalized[i + 2] === "/") {
+					regex += "(?:.*/)?";
+					i += 3;
+					continue;
+				}
+				regex += ".*";
+				i += 2;
+				continue;
+			}
+			regex += "[^/]*";
+		} else if (ch === "?") {
+			regex += "[^/]";
+		} else if (ch === "{") {
+			const close = normalized.indexOf("}", i + 1);
+			if (close !== -1) {
+				const alts = normalized
+					.slice(i + 1, close)
+					.split(",")
+					.map((part) => part.replace(/[.+^${}()|[\]\\]/g, "\\$&"));
+				regex += `(?:${alts.join("|")})`;
+				i = close + 1;
+				continue;
+			}
+			regex += "\\{";
+		} else if (/[.+^${}()|[\]\\]/.test(ch)) {
+			regex += `\\${ch}`;
+		} else {
+			regex += ch;
+		}
+		i += 1;
+	}
+	regex += "$";
+	return new RegExp(regex);
+}
+
+async function walkFiles(rootDir, { hidden = false, limit = 5000 } = {}) {
+	const results = [];
+	const stack = [rootDir];
+	while (stack.length > 0 && results.length < limit) {
+		const current = stack.pop();
+		let entries;
+		try {
+			entries = await fsp.readdir(current, { withFileTypes: true });
+		} catch {
+			continue;
+		}
+		for (const entry of entries) {
+			if (!hidden && entry.name.startsWith(".")) continue;
+			const full = path.join(current, entry.name);
+			if (entry.isDirectory()) {
+				if (!SKIP_DIRS.has(entry.name)) stack.push(full);
+			} else if (entry.isFile()) {
+				results.push(full);
+				if (results.length >= limit) break;
+			}
+		}
+	}
+	return results;
+}
+
+function killChildTree(child) {
+	const pid = child?.pid;
+	if (!pid) return;
+	if (process.platform === "win32") {
+		try {
+			const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+				stdio: "ignore",
+				windowsHide: true,
+			});
+			killer.on("error", () => {});
+			killer.unref();
+		} catch {
+			// Ignore cleanup failure
+		}
+		return;
+	}
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		try {
+			child.kill("SIGKILL");
+		} catch {
+			// Ignore cleanup failure
+		}
+	}
+}
+
+function capBufferOutput(buf) {
+	if (buf.length <= MAX_SHELL_OUTPUT_BYTES) {
+		return { text: buf.toString("utf8"), truncated: false };
+	}
+	const head = buf.subarray(0, HALF_SHELL_OUTPUT_BYTES).toString("utf8");
+	const tail = buf.subarray(buf.length - HALF_SHELL_OUTPUT_BYTES).toString("utf8");
+	const omitted = buf.length - MAX_SHELL_OUTPUT_BYTES;
+	return {
+		text: `${head}\n... [truncated ${omitted} bytes] ...\n${tail}`,
+		truncated: true,
+	};
+}
+
+async function persistOverflowLog(stdoutBuf, stderrBuf) {
+	const logDir = path.join(os.tmpdir(), "agy-turbo");
+	await fsp.mkdir(logDir, { recursive: true });
+	const logPath = path.join(
+		logDir,
+		`cmd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`,
+	);
+	const parts = [stdoutBuf];
+	if (stderrBuf.length > 0) {
+		parts.push(Buffer.from("\n--- STDERR ---\n", "utf8"), stderrBuf);
+	}
+	await fsp.writeFile(logPath, Buffer.concat(parts));
+	return logPath;
+}
+
+function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal, stdin }) {
+	const startedAt = Date.now();
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new Error("Command aborted"));
+			return;
+		}
+		const hasStdin = stdin !== undefined;
+		const child = spawn(executable, spawnArgs, {
+			cwd,
+			env,
+			stdio: [hasStdin ? "pipe" : "ignore", "pipe", "pipe"],
+			windowsHide: true,
+			detached: process.platform !== "win32",
+		});
+		if (hasStdin) {
+			child.stdin?.on("error", () => {});
+			child.stdin?.end(stdin, typeof stdin === "string" ? "utf8" : undefined);
+		}
+
+		const stdoutChunks = [];
+		const stderrChunks = [];
+		let settled = false;
+		let timedOut = false;
+
+		const finishError = (err) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+			reject(err);
+		};
+
+		const onAbort = () => {
+			killChildTree(child);
+			finishError(new Error("Command aborted"));
+		};
+
+		const timer =
+			Number.isFinite(timeoutMs) && timeoutMs > 0
+				? setTimeout(() => {
+						timedOut = true;
+						killChildTree(child);
+					}, timeoutMs)
+				: null;
+		if (timer) timer.unref();
+		signal?.addEventListener("abort", onAbort, { once: true });
+
+		child.stdout?.on("data", (chunk) => stdoutChunks.push(chunk));
+		child.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
+
+		child.on("error", (err) => {
+			finishError(new Error(`Failed to execute ${executable}: ${err.message}`));
+		});
+
+		child.on("close", async (code) => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", onAbort);
+
+			const stdoutBuf = Buffer.concat(stdoutChunks);
+			const stderrBuf = Buffer.concat(stderrChunks);
+			if (timedOut) {
+				reject(new Error(`Command timed out after ${timeoutMs}ms`));
+				return;
+			}
+			const out = capBufferOutput(stdoutBuf);
+			const err = capBufferOutput(stderrBuf);
+			const truncated = out.truncated || err.truncated;
+			let fullOutputPath;
+			if (truncated) {
+				try {
+					fullOutputPath = await persistOverflowLog(stdoutBuf, stderrBuf);
+				} catch {
+					// Best-effort log save
+				}
+			}
+			resolve({
+				stdout: out.text,
+				stderr: err.text,
+				exitCode: typeof code === "number" ? code : 1,
+				wallMs: Date.now() - startedAt,
+				truncated,
+				...(fullOutputPath ? { fullOutputPath } : {}),
+			});
+		});
+	});
+}
+
+function normalizePositionalOrObject(rawArgs, mapper) {
+	if (Array.isArray(rawArgs)) {
+		if (rawArgs.length === 1 && isPlainObject(rawArgs[0])) {
+			return rawArgs[0];
+		}
+		return mapper(...rawArgs);
+	}
+	return isPlainObject(rawArgs) ? rawArgs : mapper(rawArgs);
+}
+
+function sliceUtf8Safe(buf, maxBytes) {
+	if (buf.length <= maxBytes) return { text: buf.toString("utf8"), truncatedBytes: 0 };
+	let end = maxBytes;
+	// Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte char
+	while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
+	// If we landed on a multibyte lead byte whose sequence would exceed maxBytes, drop it too
+	if (end > 0 && buf[end] >= 0xc0) {
+		const lead = buf[end];
+		const seqLen = (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xf0) === 0xe0 ? 3 : 2;
+		if (end + seqLen > maxBytes) end -= 1;
+	}
+	return { text: buf.subarray(0, Math.max(0, end)).toString("utf8"), truncatedBytes: buf.length - Math.max(0, end) };
+}
+
+async function execRead(cwd, input) {
+	const {
+		path: targetPath,
+		startLine,
+		endLine,
+		maxBytes = DEFAULT_READ_MAX_BYTES,
+		lineNumbers = false,
+	} = input;
+	const fullPath = resolvePath(cwd, targetPath);
+	const raw = await fsp.readFile(fullPath);
+
+	if (startLine !== undefined || endLine !== undefined || lineNumbers) {
+		const lines = raw.toString("utf8").replace(/\r\n/g, "\n").split("\n");
+		const startIdx = Math.max(0, (Number(startLine) || 1) - 1);
+		const endIdx = endLine !== undefined ? Number(endLine) : lines.length;
+		const sliceArr = lines.slice(startIdx, endIdx);
+		const sliced = lineNumbers
+			? sliceArr.map((l, i) => `L${startIdx + i + 1}: ${l}`).join("\n")
+			: sliceArr.join("\n");
+		const buf = Buffer.from(sliced, "utf8");
+		const { text, truncatedBytes } = sliceUtf8Safe(buf, maxBytes);
+		return truncatedBytes > 0 ? `${text}\n... [truncated ${truncatedBytes} bytes]` : text;
+	}
+
+	const { text, truncatedBytes } = sliceUtf8Safe(raw, maxBytes);
+	return truncatedBytes > 0 ? `${text}\n... [truncated ${truncatedBytes} bytes]` : text;
+}
+
+async function execReadJson(cwd, input) {
+	const fullPath = resolvePath(cwd, input.path);
+	const content = await fsp.readFile(fullPath, "utf8");
+	return JSON.parse(content);
+}
+
+async function execWrite(cwd, input) {
+	const fullPath = resolvePath(cwd, input.path);
+	const contentStr = typeof input.content === "string" ? input.content : JSON.stringify(input.content, null, 2);
+	await fsp.mkdir(path.dirname(fullPath), { recursive: true });
+	if (input.append) {
+		await fsp.appendFile(fullPath, contentStr, "utf8");
+	} else {
+		await fsp.writeFile(fullPath, contentStr, "utf8");
+	}
+	return { path: fullPath, bytes: Buffer.byteLength(contentStr, "utf8") };
+}
+
+async function execEdit(cwd, input) {
+	const { path: targetPath, oldText, newText, replaceAll = false } = input;
+	if (typeof oldText !== "string" || oldText.length === 0) {
+		throw new Error("edit requires a non-empty oldText string");
+	}
+	if (typeof newText !== "string") {
+		throw new Error("edit requires a newText string");
+	}
+	const fullPath = resolvePath(cwd, targetPath);
+	const original = await fsp.readFile(fullPath, "utf8");
+	const linesBefore = original.split(/\r?\n/).length;
+
+	let count = 0;
+	let searchIdx = 0;
+	while (true) {
+		const hit = original.indexOf(oldText, searchIdx);
+		if (hit === -1) break;
+		count += 1;
+		searchIdx = hit + oldText.length;
+		if (count > 1 && !replaceAll) break;
+	}
+
+	if (count === 0) {
+		throw new Error(`oldText not found in ${fullPath}`);
+	}
+	if (count > 1 && !replaceAll) {
+		throw new Error(`oldText matched multiple times in ${fullPath}; pass replaceAll: true or provide more context`);
+	}
+
+	const updated = replaceAll ? original.split(oldText).join(newText) : original.replace(oldText, newText);
+	const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}`;
+	await fsp.writeFile(tmpPath, updated, "utf8");
+	await fsp.rename(tmpPath, fullPath);
+
+	return {
+		path: fullPath,
+		replacements: count,
+		linesBefore,
+		linesAfter: updated.split(/\r?\n/).length,
+	};
+}
+
+async function execLs(cwd, input) {
+	const dirPath = input?.path ? resolvePath(cwd, input.path) : cwd;
+	const showAll = Boolean(input?.all);
+	const dirents = await fsp.readdir(dirPath, { withFileTypes: true });
+	const entries = [];
+	for (const d of dirents) {
+		if (!showAll && d.name.startsWith(".")) continue;
+		const full = path.join(dirPath, d.name);
+		let type = "other";
+		if (d.isFile()) type = "file";
+		else if (d.isDirectory()) type = "dir";
+		else if (d.isSymbolicLink()) type = "symlink";
+		let size = 0;
+		if (type === "file") {
+			try {
+				size = (await fsp.stat(full)).size;
+			} catch {
+				size = 0;
+			}
+		}
+		entries.push({ name: d.name, type, size });
+	}
+	entries.sort((a, b) => a.name.localeCompare(b.name));
+	return entries;
+}
+
+async function execGlob(defaultCwd, input, signal) {
+	const pattern = input?.pattern;
+	if (typeof pattern !== "string" || pattern.trim() === "") {
+		throw new Error("glob requires a non-empty pattern string");
+	}
+	const baseDir = input.cwd ? resolvePath(defaultCwd, input.cwd) : defaultCwd;
+	const limit = Math.max(1, Number(input.limit) || DEFAULT_GLOB_LIMIT);
+	const hidden = Boolean(input.hidden);
+
+	const rg = findRgBinary();
+	if (rg) {
+		const args = ["--files", "--path-separator=/", "--glob", pattern];
+		if (hidden) args.push("--hidden");
+		const res = await runSpawnedProcess(rg, args, {
+			cwd: baseDir,
+			env: process.env,
+			timeoutMs: 30_000,
+			signal,
+		});
+		if (res.exitCode !== 0 && res.exitCode !== 1) {
+			throw new Error(res.stderr.trim() || `rg --files failed with exit ${res.exitCode}`);
+		}
+		return res.stdout
+			.replace(/\r\n/g, "\n")
+			.split("\n")
+			.map((line) => line.replace(/^\.\//, "").trim())
+			.filter(Boolean)
+			.sort()
+			.slice(0, limit);
+	}
+
+	const rx = globToRegex(pattern);
+	const files = await walkFiles(baseDir, { hidden, limit: limit * 10 });
+	return files
+		.map((f) => toPosixRel(baseDir, f))
+		.filter((rel) => rx.test(rel))
+		.sort()
+		.slice(0, limit);
+}
+
+async function execGrep(defaultCwd, input, signal) {
+	const pattern = input?.pattern;
+	if (typeof pattern !== "string" || pattern.length === 0) {
+		throw new Error("grep requires a non-empty pattern string");
+	}
+	const rawTarget = input.path ? resolvePath(defaultCwd, input.path) : defaultCwd;
+	let isTargetFile = false;
+	try {
+		isTargetFile = fs.statSync(rawTarget).isFile();
+	} catch {
+		isTargetFile = false;
+	}
+	const targetDir = isTargetFile ? path.dirname(rawTarget) : rawTarget;
+	const rgTarget = isTargetFile ? path.basename(rawTarget) : ".";
+	const limit = Math.max(1, Number(input.limit) || DEFAULT_GREP_LIMIT);
+	const filesOnly = Boolean(input.filesOnly);
+	const ignoreCase = Boolean(input.ignoreCase);
+	const fixedStrings = Boolean(input.fixedStrings);
+	const globPattern = input.glob;
+	const contextLines = Math.max(0, Math.min(Number(input.contextLines) || 0, 10));
+
+	const formatFile = (rawFile) => {
+		const cleaned = rawFile.replace(/^\.\//, "").replace(/^\.\\/, "");
+		const abs = path.resolve(targetDir, cleaned);
+		const relToDefault = toPosixRel(defaultCwd, abs);
+		return relToDefault.startsWith("..") ? abs.split(path.sep).join("/") : relToDefault;
+	};
+
+	const rg = findRgBinary();
+	if (rg) {
+		const args = filesOnly
+			? ["--files-with-matches", "--path-separator=/", "--color=never"]
+			: ["--json", "--path-separator=/", "--color=never"];
+		if (!filesOnly && contextLines > 0) args.push("-C", String(contextLines));
+		if (ignoreCase) args.push("-i");
+		if (fixedStrings) args.push("-F");
+		if (globPattern) args.push("--glob", globPattern);
+		args.push("--", pattern, rgTarget);
+
+		const res = await runSpawnedProcess(rg, args, {
+			cwd: targetDir,
+			env: process.env,
+			timeoutMs: 30_000,
+			signal,
+		});
+		if (res.exitCode !== 0 && res.exitCode !== 1) {
+			throw new Error(res.stderr.trim() || `rg failed with exit ${res.exitCode}`);
+		}
+		const lines = res.stdout
+			.replace(/\r\n/g, "\n")
+			.split("\n")
+			.filter(Boolean);
+
+		if (filesOnly) {
+			return lines.map(formatFile).slice(0, limit);
+		}
+
+		const matches = [];
+		const filesSet = new Set();
+		let totalMatches = 0;
+		const pendingBefore = new Map();
+		const lastMatchByFile = new Map();
+
+		for (const rawLine of lines) {
+			let ev;
+			try {
+				ev = JSON.parse(rawLine);
+			} catch {
+				continue;
+			}
+			const evType = ev?.type;
+			if (evType === "end" || evType === "begin") {
+				const fp = ev?.data?.path?.text;
+				if (fp) {
+					const f = formatFile(fp);
+					pendingBefore.delete(f);
+					lastMatchByFile.delete(f);
+				}
+				continue;
+			}
+			if (evType !== "match" && evType !== "context") continue;
+			const fp = ev?.data?.path?.text;
+			const lineNum = Number(ev?.data?.line_number) || 0;
+			const lineText = String(ev?.data?.lines?.text ?? "").replace(/\r?\n$/, "");
+			if (!fp || !lineNum) continue;
+			const file = formatFile(fp);
+
+			if (evType === "context") {
+				if (contextLines > 0) {
+					const lastM = lastMatchByFile.get(file);
+					if (lastM && lineNum > lastM.line && lineNum <= lastM.line + contextLines) {
+						lastM.after.push(`${lineNum}: ${lineText}`);
+					} else {
+						const arr = pendingBefore.get(file) || [];
+						arr.push({ line: lineNum, text: `${lineNum}: ${lineText}` });
+						if (arr.length > contextLines) arr.shift();
+						pendingBefore.set(file, arr);
+					}
+				}
+				continue;
+			}
+
+			// evType === "match"
+			totalMatches += 1;
+			filesSet.add(file);
+			if (matches.length < limit) {
+				const entry = { file, line: lineNum, text: lineText };
+				if (contextLines > 0) {
+					const beforeRaw = pendingBefore.get(file) || [];
+					entry.before = beforeRaw
+						.filter((b) => b.line < lineNum && b.line >= lineNum - contextLines)
+						.map((b) => b.text);
+					entry.after = [];
+					pendingBefore.delete(file);
+					lastMatchByFile.set(file, entry);
+				}
+				matches.push(entry);
+			}
+		}
+		return {
+			matches,
+			files: [...filesSet],
+			totalMatches,
+			truncated: totalMatches > limit,
+		};
+	}
+
+	const flags = ignoreCase ? "i" : "";
+	const needle = fixedStrings ? null : new RegExp(pattern, flags);
+	const globRx = globPattern ? globToRegex(globPattern) : null;
+	const files = isTargetFile ? [rawTarget] : await walkFiles(targetDir, { limit: 2000 });
+	const matches = [];
+	const filesSet = new Set();
+	let totalMatches = 0;
+
+	for (const full of files) {
+		const rel = toPosixRel(targetDir, full);
+		if (globRx && !globRx.test(rel)) continue;
+		const displayPath = formatFile(rel);
+		let content;
+		try {
+			content = await fsp.readFile(full, "utf8");
+		} catch {
+			continue;
+		}
+		const lines = content.split(/\r?\n/);
+		for (let i = 0; i < lines.length; i++) {
+			const text = lines[i];
+			const hit = fixedStrings
+				? ignoreCase
+					? text.toLowerCase().includes(pattern.toLowerCase())
+					: text.includes(pattern)
+				: needle.test(text);
+			if (!hit) continue;
+			totalMatches += 1;
+			filesSet.add(displayPath);
+			if (matches.length < limit) {
+				matches.push({ file: displayPath, line: i + 1, text });
+			}
+		}
+	}
+
+	if (filesOnly) {
+		return [...filesSet].slice(0, limit);
+	}
+	return {
+		matches,
+		files: [...filesSet],
+		totalMatches,
+		truncated: totalMatches > limit,
+	};
+}
+
+function assertSafeCommand(command) {
+	if (typeof command !== "string" || command.trim() === "") {
+		throw new Error("Command must be a non-empty string");
+	}
+	if (CATASTROPHIC_RX.test(command)) {
+		throw new Error("Blocked catastrophic recursive root deletion command");
+	}
+}
+
+async function execBash(defaultCwd, input, signal) {
+	const command = input?.command;
+	assertSafeCommand(command);
+	const cwd = input.cwd ? resolvePath(defaultCwd, input.cwd) : defaultCwd;
+	const timeoutMs = Number(input.timeoutMs) > 0 ? Number(input.timeoutMs) : DEFAULT_SHELL_TIMEOUT_MS;
+	const env = {
+		...process.env,
+		...UTF8_CHILD_ENV,
+		...(isPlainObject(input.env) ? input.env : {}),
+		MSYS_NO_PATHCONV: "1",
+		MSYS2_ARG_CONV_EXCL: "*",
+	};
+
+	const bashExe = findGitBash();
+	if (bashExe) {
+		return runSpawnedProcess(bashExe, ["-lc", command], { cwd, env, timeoutMs, signal });
+	}
+	return execPwsh(defaultCwd, input, signal);
+}
+
+async function execPwsh(defaultCwd, input, signal) {
+	const command = input?.command;
+	assertSafeCommand(command);
+	const cwd = input.cwd ? resolvePath(defaultCwd, input.cwd) : defaultCwd;
+	const timeoutMs = Number(input.timeoutMs) > 0 ? Number(input.timeoutMs) : DEFAULT_SHELL_TIMEOUT_MS;
+	const env = {
+		...process.env,
+		...UTF8_CHILD_ENV,
+		...(isPlainObject(input.env) ? input.env : {}),
+	};
+	const wrapped = `$ProgressPreference = 'SilentlyContinue'; $__u8 = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = $__u8; [Console]::InputEncoding = $__u8; $OutputEncoding = $__u8;\n${command}`;
+	return runSpawnedProcess(
+		findPwshBinary(),
+		["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped],
+		{ cwd, env, timeoutMs, signal },
+	);
+}
+
+async function execPython(defaultCwd, input, signal) {
+	const code = input?.code ?? input?.script;
+	if (typeof code !== "string" || code.trim() === "") {
+		throw new Error("python requires a non-empty code string");
+	}
+	const cwd = input.cwd ? resolvePath(defaultCwd, input.cwd) : defaultCwd;
+	const timeoutMs = Number(input.timeoutMs) > 0 ? Number(input.timeoutMs) : DEFAULT_SHELL_TIMEOUT_MS;
+	const env = {
+		...process.env,
+		...UTF8_CHILD_ENV,
+		...(isPlainObject(input.env) ? input.env : {}),
+	};
+	const extraArgs = Array.isArray(input.args) ? input.args.map(String) : [];
+	return runSpawnedProcess(
+		findPythonBinary(),
+		["-X", "utf8", "-", ...extraArgs],
+		{ cwd, env, timeoutMs, signal, stdin: code },
+	);
+}
+
+function inferValueSchema(val, depth = 0) {
+	if (val === null) return "null";
+	if (val === undefined) return "undefined";
+	if (Array.isArray(val)) {
+		if (val.length === 0 || depth >= 2) return `Array(${val.length})`;
+		return `Array<${inferValueSchema(val[0], depth + 1)}>(${val.length})`;
+	}
+	if (typeof val === "object") {
+		if (depth >= 2) return "object";
+		const out = {};
+		for (const k of Object.keys(val).slice(0, 25)) {
+			out[k] = inferValueSchema(val[k], depth + 1);
+		}
+		return out;
+	}
+	return typeof val;
+}
+
+function truncateDeepStrings(val, maxStr = 180, depth = 0) {
+	if (typeof val === "string") {
+		return val.length > maxStr ? `${val.slice(0, maxStr)}...` : val;
+	}
+	if (Array.isArray(val)) {
+		return depth >= 2 ? `[${val.length} items]` : val.slice(0, 5).map((v) => truncateDeepStrings(v, maxStr, depth + 1));
+	}
+	if (isPlainObject(val)) {
+		if (depth >= 3) return "{...}";
+		const out = {};
+		for (const k of Object.keys(val).slice(0, 20)) {
+			out[k] = truncateDeepStrings(val[k], maxStr, depth + 1);
+		}
+		return out;
+	}
+	return val;
+}
+
+const ERROR_LINE_RX = /\b(?:error|exception|traceback|fatal|fail(?:ed|ure)?|panic|err!|syntaxerror|typeerror|referenceerror)\b/i;
+
+function execDistill(inputObj) {
+	let target = inputObj?.data !== undefined ? inputObj.data : inputObj;
+	const sampleSize = Math.max(1, Math.min(Number(inputObj?.sampleSize) || 3, 10));
+	const maxErrors = Math.max(1, Math.min(Number(inputObj?.maxErrors) || 50, 200));
+
+	if (typeof target === "string") {
+		const trimmed = target.trim();
+		if (
+			(trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+			(trimmed.startsWith("{") && trimmed.endsWith("}"))
+		) {
+			try {
+				target = JSON.parse(trimmed);
+			} catch {
+				// Treat as plain text/log
+			}
+		} else if (trimmed.includes("\n")) {
+			const rawLines = trimmed.replace(/\r\n/g, "\n").split("\n");
+			const firstLine = rawLines[0]?.trim() || "";
+			if (firstLine.startsWith("{") && firstLine.endsWith("}")) {
+				const parsedJsonl = [];
+				let jsonlOk = true;
+				for (const line of rawLines) {
+					if (!line.trim()) continue;
+					try {
+						parsedJsonl.push(JSON.parse(line));
+					} catch {
+						jsonlOk = false;
+						break;
+					}
+				}
+				if (jsonlOk && parsedJsonl.length > 0) target = parsedJsonl;
+			}
+		}
+	}
+
+	if (Array.isArray(target)) {
+		const errors = [];
+		for (let i = 0; i < target.length && errors.length < maxErrors; i++) {
+			const item = target[i];
+			const serialized = typeof item === "string" ? item : JSON.stringify(item);
+			if (
+				(isPlainObject(item) && (item.error || item.err || item.status === "failed" || item.ok === false)) ||
+				ERROR_LINE_RX.test(serialized || "")
+			) {
+				errors.push({ index: i, item: truncateDeepStrings(item) });
+			}
+		}
+		return {
+			kind: "array",
+			totalCount: target.length,
+			itemSchema: target.length > 0 ? inferValueSchema(target[0]) : "empty",
+			sample: target.slice(0, sampleSize).map((x) => truncateDeepStrings(x)),
+			errorCount: errors.length,
+			errors,
+		};
+	}
+
+	if (isPlainObject(target)) {
+		const keys = Object.keys(target);
+		const summary = {};
+		for (const k of keys.slice(0, 30)) {
+			summary[k] = inferValueSchema(target[k]);
+		}
+		return {
+			kind: "object",
+			keyCount: keys.length,
+			schema: summary,
+			sample: truncateDeepStrings(target),
+		};
+	}
+
+	const text = String(target ?? "");
+	const lines = text.replace(/\r\n/g, "\n").split("\n");
+	const errorLines = [];
+	for (let i = 0; i < lines.length; i++) {
+		if (ERROR_LINE_RX.test(lines[i])) {
+			errorLines.push(`${i + 1}: ${lines[i].slice(0, 300)}`);
+		}
+	}
+	return {
+		kind: "log",
+		totalLines: lines.length,
+		totalChars: text.length,
+		errorCount: errorLines.length,
+		errors: errorLines.slice(0, maxErrors),
+		head: lines.slice(0, Math.min(5, lines.length)),
+		tail: lines.length > 5 ? lines.slice(-Math.min(5, lines.length)) : [],
+	};
+}
+
+let cachedAstGrepPath;
+function findAstGrepBinary() {
+	if (cachedAstGrepPath !== undefined) return cachedAstGrepPath;
+	const home = os.homedir();
+	const exeName = process.platform === "win32" ? "ast-grep.exe" : "ast-grep";
+	const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+
+	for (const dir of pathDirs) {
+		const direct = path.join(dir, exeName);
+		if (fs.existsSync(direct)) {
+			cachedAstGrepPath = direct;
+			return cachedAstGrepPath;
+		}
+		if (process.platform === "win32") {
+			const nested = path.join(dir, "node_modules", "@ast-grep", "cli", "ast-grep.exe");
+			if (fs.existsSync(nested)) {
+				cachedAstGrepPath = nested;
+				return cachedAstGrepPath;
+			}
+		}
+	}
+
+	const extra =
+		process.platform === "win32"
+			? [
+					path.join(path.dirname(process.execPath), "node_modules", "@ast-grep", "cli", "ast-grep.exe"),
+					path.join(process.env.APPDATA || path.join(home, "AppData", "Roaming"), "npm", "node_modules", "@ast-grep", "cli", "ast-grep.exe"),
+					path.join(home, ".cargo", "bin", "ast-grep.exe"),
+					path.join(home, "scoop", "shims", "ast-grep.exe"),
+				]
+			: ["/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep", "/usr/bin/ast-grep", path.join(home, ".cargo", "bin", "ast-grep")];
+
+	for (const candidate of extra) {
+		if (fs.existsSync(candidate)) {
+			cachedAstGrepPath = candidate;
+			return cachedAstGrepPath;
+		}
+	}
+
+	cachedAstGrepPath = null;
+	return cachedAstGrepPath;
+}
+
+async function execAstOutline(cwd, { path: targetPath = ".", items, view, match, type, pubMembers, timeoutMs = 30_000 } = {}, signal) {
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+	const absTarget = resolvePath(cwd, targetPath);
+	const args = ["outline", absTarget];
+	if (items) args.push("--items", String(items));
+	if (view) args.push("--view", String(view));
+	if (match) args.push("--match", String(match));
+	if (type) args.push("--type", String(type));
+	if (pubMembers) args.push("--pub-members");
+
+	const res = await runSpawnedProcess(bin, args, {
+		cwd,
+		env: { ...process.env, ...UTF8_CHILD_ENV },
+		timeoutMs,
+		signal,
+	});
+	if (res.exitCode !== 0 && !res.stdout.trim()) {
+		throw new Error(`ast-grep outline failed (exit ${res.exitCode}): ${(res.stderr || "").trim().slice(0, 300)}`);
+	}
+	return res.stdout.trim();
+}
+
+async function execAstSearch(cwd, { pattern, lang, path: targetPath = ".", limit = 100, timeoutMs = 30_000 } = {}, signal) {
+	if (typeof pattern !== "string" || !pattern.trim()) {
+		throw new Error("astSearch requires a non-empty pattern");
+	}
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+	const absTarget = resolvePath(cwd, targetPath);
+	const args = ["run", "-p", pattern, "--json=compact"];
+	if (lang) args.push("-l", String(lang));
+	args.push(absTarget);
+
+	const res = await runSpawnedProcess(bin, args, {
+		cwd,
+		env: { ...process.env, ...UTF8_CHILD_ENV },
+		timeoutMs,
+		signal,
+	});
+	if (res.exitCode !== 0 && res.exitCode !== 1 && !res.stdout.trim()) {
+		throw new Error(`ast-grep run failed (exit ${res.exitCode}): ${(res.stderr || "").trim().slice(0, 300)}`);
+	}
+	const rawOut = res.stdout.trim();
+	if (!rawOut || rawOut === "[]") {
+		return { matches: [], files: [], totalMatches: 0, truncated: false };
+	}
+	const parsed = JSON.parse(rawOut);
+	const maxItems = Math.max(1, Math.min(Number(limit) || 100, 500));
+	const filesSet = new Set();
+	const matches = [];
+	for (const item of parsed) {
+		const rel = toPosixRel(cwd, item.file || "");
+		filesSet.add(rel);
+		if (matches.length < maxItems) {
+			matches.push({
+				file: rel,
+				line: (item.range?.start?.line ?? 0) + 1,
+				endLine: (item.range?.end?.line ?? 0) + 1,
+				text: String(item.text || "").replace(/\s+/g, " ").trim().slice(0, 200),
+			});
+		}
+	}
+	return {
+		matches,
+		files: Array.from(filesSet),
+		totalMatches: parsed.length,
+		truncated: parsed.length > maxItems,
+	};
+}
+
+async function execAstRewrite(cwd, { pattern, rewrite, lang, path: targetPath = ".", apply = false, timeoutMs = 45_000 } = {}, signal) {
+	if (typeof pattern !== "string" || !pattern.trim()) {
+		throw new Error("astRewrite requires a non-empty pattern");
+	}
+	if (typeof rewrite !== "string") {
+		throw new Error("astRewrite requires a rewrite string");
+	}
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+	const absTarget = resolvePath(cwd, targetPath);
+	const args = ["run", "-p", pattern, "-r", rewrite];
+	if (lang) args.push("-l", String(lang));
+	if (apply) args.push("--update-all");
+	args.push(absTarget);
+
+	const res = await runSpawnedProcess(bin, args, {
+		cwd,
+		env: { ...process.env, ...UTF8_CHILD_ENV },
+		timeoutMs,
+		signal,
+	});
+	return {
+		applied: Boolean(apply),
+		exitCode: res.exitCode,
+		wallMs: res.wallMs,
+		output: (res.stdout || res.stderr || "").trim().slice(0, 6000),
+	};
+}
+
+async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100, timeoutMs = 45_000 } = {}, signal) {
+	if (typeof ruleYaml !== "string" || !ruleYaml.trim()) {
+		throw new Error("astScan requires a non-empty YAML rule string (ruleYaml)");
+	}
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+	const absTarget = resolvePath(cwd, targetPath);
+	const args = ["scan", "--inline-rules", ruleYaml, "--json=compact", absTarget];
+
+	const res = await runSpawnedProcess(bin, args, {
+		cwd,
+		env: { ...process.env, ...UTF8_CHILD_ENV },
+		timeoutMs,
+		signal,
+	});
+	if (res.exitCode !== 0 && res.exitCode !== 1 && !res.stdout.trim()) {
+		throw new Error(`ast-grep scan failed (exit ${res.exitCode}): ${(res.stderr || "").trim().slice(0, 300)}`);
+	}
+	const rawOut = res.stdout.trim();
+	if (!rawOut || rawOut === "[]") {
+		return { matches: [], files: [], totalMatches: 0, truncated: false };
+	}
+	const parsed = JSON.parse(rawOut);
+	const maxItems = Math.max(1, Math.min(Number(limit) || 100, 500));
+	const filesSet = new Set();
+	const matches = [];
+	for (const item of parsed) {
+		const rel = toPosixRel(cwd, item.file || "");
+		filesSet.add(rel);
+		if (matches.length < maxItems) {
+			matches.push({
+				ruleId: item.ruleId || "",
+				file: rel,
+				line: (item.range?.start?.line ?? 0) + 1,
+				endLine: (item.range?.end?.line ?? 0) + 1,
+				text: String(item.text || "").replace(/\s+/g, " ").trim().slice(0, 200),
+			});
+		}
+	}
+	return {
+		matches,
+		files: Array.from(filesSet),
+		totalMatches: parsed.length,
+		truncated: parsed.length > maxItems,
+	};
+}
+
+const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing|Blocking waiting for file lock)\b/;
+const PWSH_SYNTAX_RX = /(?:\$env:|\$LASTEXITCODE|\bSet-Location\b|\bGet-ChildItem\b|\bSelect-Object\b|\bSelect-String\b|\bRemove-Item\b|\bWrite-Host\b|\bJoin-Path\b|\bTest-Path\b|@\s*['"])/i;
+const DOC_OR_ATTR_LINE_RX = /^(?:#\[|\/\/\/|\/\/!|\/\*\*|\*\/|\*(?:\s|$)|@(?!import\b|media\b|keyframes\b|layer\b)[A-Za-z_])/;
+
+function extractTraitFromImplSignature(sig) {
+	if (typeof sig !== "string") return "";
+	const m = sig.match(/\bimpl(?:<[^>]*>)?\s+([A-Za-z0-9_:]+)(?:<[^>]*>)?\s+for\s+([A-Za-z0-9_:]+)/);
+	return m ? m[1] : "";
+}
+
+function expandStartUpwardForDocs(lines, startLine0) {
+	let idx = startLine0;
+	let inBlockComment = false;
+	while (idx > 0) {
+		const prev = lines[idx - 1].trim();
+		if (!prev) break;
+		if (prev.endsWith("*/")) {
+			inBlockComment = true;
+			idx -= 1;
+			if (prev.startsWith("/*")) inBlockComment = false;
+			continue;
+		}
+		if (inBlockComment) {
+			idx -= 1;
+			if (prev.startsWith("/*")) inBlockComment = false;
+			continue;
+		}
+		if (DOC_OR_ATTR_LINE_RX.test(prev)) {
+			idx -= 1;
+			continue;
+		}
+		break;
+	}
+	return idx;
+}
+
+function parseOutlineJsonStream(stdout) {
+	const items = [];
+	for (const line of String(stdout || "").split(/\r?\n/)) {
+		const t = line.trim();
+		if (!t || !t.startsWith("{")) continue;
+		try {
+			const obj = JSON.parse(t);
+			if (Array.isArray(obj.items)) items.push(...obj.items);
+		} catch {
+			// Skip non-JSON line
+		}
+	}
+	return items;
+}
+
+async function outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signal) {
+	if (/\.svelte$/i.test(absTarget)) {
+		const scriptRx = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
+		const collected = [];
+		let m;
+		while ((m = scriptRx.exec(rawText)) !== null) {
+			const bodyOffset = m.index + m[0].indexOf(">") + 1;
+			const lineOffset = rawText.slice(0, bodyOffset).split("\n").length - 1;
+			const scriptBody = m[1];
+			if (!scriptBody.trim()) continue;
+			const res = await runSpawnedProcess(
+				bin,
+				["outline", "--lang", "ts", "--view", "expanded", "--json=stream", "--stdin"],
+				{
+					cwd,
+					env: { ...process.env, ...UTF8_CHILD_ENV },
+					timeoutMs,
+					signal,
+					stdin: scriptBody,
+				},
+			);
+			const parsed = parseOutlineJsonStream(res.stdout);
+			const shift = (it) => {
+				if (it?.range?.start) it.range.start.line = (it.range.start.line ?? 0) + lineOffset;
+				if (it?.range?.end) it.range.end.line = (it.range.end.line ?? 0) + lineOffset;
+				if (Array.isArray(it?.members)) it.members.forEach(shift);
+			};
+			parsed.forEach(shift);
+			collected.push(...parsed);
+		}
+		return collected;
+	}
+
+	const res = await runSpawnedProcess(
+		bin,
+		["outline", "--view", "expanded", "--json=stream", absTarget],
+		{
+			cwd,
+			env: { ...process.env, ...UTF8_CHILD_ENV },
+			timeoutMs,
+			signal,
+		},
+	);
+	if (res.exitCode !== 0 && !res.stdout.trim()) {
+		throw new Error(`ast-grep outline failed (exit ${res.exitCode}): ${(res.stderr || "").trim().slice(0, 300)}`);
+	}
+	return parseOutlineJsonStream(res.stdout);
+}
+
+async function execAstExtract(
+	cwd,
+	{ path: targetPath, names, maxLinesPerSymbol = 300, includeDocs = true, includeFields = false, timeoutMs = 30_000 } = {},
+	signal,
+) {
+	if (typeof targetPath !== "string" || !targetPath.trim()) {
+		throw new Error("astExtract requires a file path");
+	}
+	const reqNames = (Array.isArray(names) ? names : typeof names === "string" ? [names] : [])
+		.map((s) => String(s).trim())
+		.filter(Boolean);
+	if (reqNames.length === 0) {
+		throw new Error("astExtract requires at least one symbol name in `names`");
+	}
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+
+	const absTarget = resolvePath(cwd, targetPath);
+	const rawText = (await fsp.readFile(absTarget, "utf8")).replace(/\r\n/g, "\n");
+	const lines = rawText.split("\n");
+	const items = await outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signal);
+
+	const flat = [];
+	for (const item of items) {
+		const symType = String(item.symbolType || item.astKind || "");
+		const itemName = String(item.name || "");
+		const sig = String(item.signature || "");
+		const traitName = extractTraitFromImplSignature(sig);
+		const start0 = item?.range?.start?.line;
+		const end0 = item?.range?.end?.line;
+		if (typeof start0 === "number" && typeof end0 === "number") {
+			flat.push({
+				name: itemName,
+				qualifiedName: traitName ? `impl ${traitName} for ${itemName}` : itemName,
+				aliases: [itemName, sig].filter(Boolean),
+				symbolType: symType,
+				start0,
+				end0,
+			});
+		}
+		if (Array.isArray(item.members)) {
+			for (const mem of item.members) {
+				const memType = String(mem.symbolType || mem.astKind || "");
+				if (!includeFields && memType === "field") continue;
+				const mStart = mem?.range?.start?.line;
+				const mEnd = mem?.range?.end?.line;
+				if (typeof mStart !== "number" || typeof mEnd !== "number") continue;
+				const memName = String(mem.name || "");
+				const qName = itemName ? `${itemName}::${memName}` : memName;
+				const aliases = [memName, qName];
+				if (traitName && memName) aliases.push(`${traitName}::${memName}`);
+				flat.push({
+					name: memName,
+					qualifiedName: qName,
+					aliases,
+					symbolType: memType || "member",
+					start0: mStart,
+					end0: mEnd,
+				});
+			}
+		}
+	}
+
+	const maxLines = Math.max(20, Math.min(Number(maxLinesPerSymbol) || 300, 800));
+	const seenKey = new Set();
+	const matches = [];
+	const notFound = [];
+
+	for (const query of reqNames) {
+		const hits = flat.filter(
+			(s) =>
+				s.qualifiedName === query ||
+				s.name === query ||
+				s.aliases.some((a) => a === query || (query.includes("impl ") && a.includes(query))),
+		);
+		if (hits.length === 0) {
+			notFound.push(query);
+			continue;
+		}
+		for (const hit of hits) {
+			const key = `${hit.start0}:${hit.end0}`;
+			if (seenKey.has(key)) continue;
+			seenKey.add(key);
+			const effStart0 = includeDocs ? expandStartUpwardForDocs(lines, hit.start0) : hit.start0;
+			const effEnd0 = Math.min(lines.length - 1, hit.end0);
+			const cappedEnd0 = Math.min(effEnd0, effStart0 + maxLines - 1);
+			const bodyLines = lines
+				.slice(effStart0, cappedEnd0 + 1)
+				.map((l, idx) => `L${effStart0 + idx + 1}: ${l}`);
+			if (cappedEnd0 < effEnd0) {
+				bodyLines.push(`... [truncated ${effEnd0 - cappedEnd0} lines; total L${effStart0 + 1}-L${effEnd0 + 1}]`);
+			}
+			matches.push({
+				name: hit.name,
+				qualifiedName: hit.qualifiedName,
+				symbolType: hit.symbolType,
+				startLine: effStart0 + 1,
+				endLine: effEnd0 + 1,
+				code: bodyLines.join("\n"),
+			});
+		}
+	}
+
+	return {
+		file: toPosixRel(cwd, absTarget),
+		matches,
+		notFound,
+	};
+}
+
+export async function execRunQuiet(
+	cwd,
+	{ command, cwd: subCwd, timeoutMs = 175_000, env, maxLines = 35, shell = "auto" } = {},
+	signal,
+) {
+	const effTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 175_000, 300_000));
+	const shellMode = String(shell || "auto").toLowerCase();
+	const usePwsh =
+		shellMode === "pwsh" ||
+		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(String(command || "")));
+	const runner = usePwsh ? execPwsh : execBash;
+	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env }, signal);
+	const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").replace(/\r\n/g, "\n");
+	const allLines = combined.split("\n").filter((l) => l.trim() !== "");
+	const clean = allLines.filter((l) => !NOISE_BUILD_LINE_RX.test(l));
+	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
+
+	if (res.exitCode === 0) {
+		return {
+			ok: true,
+			exitCode: 0,
+			shellUsed: usePwsh ? "pwsh" : "bash",
+			wallMs: res.wallMs,
+			totalLines: allLines.length,
+			summary: clean.slice(-Math.min(10, cap)),
+		};
+	}
+
+	const picked = [];
+	const seen = new Set();
+	for (let i = 0; i < clean.length && picked.length < cap; i++) {
+		if (ERROR_LINE_RX.test(clean[i]) || /^\s*(?:error\[E\d+\]|warning\[|-->|FAIL\b|✗|×)/.test(clean[i])) {
+			const start = Math.max(0, i - 1);
+			const end = Math.min(clean.length - 1, i + 3);
+			for (let j = start; j <= end && picked.length < cap; j++) {
+				if (!seen.has(j)) {
+					seen.add(j);
+					picked.push(clean[j].slice(0, 260));
+				}
+			}
+		}
+	}
+	const tail = clean.slice(-Math.min(15, cap)).map((l) => l.slice(0, 260));
+	return {
+		ok: false,
+		exitCode: res.exitCode,
+		shellUsed: usePwsh ? "pwsh" : "bash",
+		wallMs: res.wallMs,
+		totalLines: allLines.length,
+		errors: picked.length > 0 ? picked : tail,
+		tail: picked.length > 0 ? tail.slice(-8) : [],
+		...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
+	};
+}
+
+export function buildLocalTools(getCwd) {
+	const currentCwd = () => (typeof getCwd === "function" ? getCwd() : getCwd) || process.cwd();
+
+	const toolSpecs = [
+		{
+			name: "read",
+			namespace: "fs",
+			description: "Read a UTF-8 text file (optional 1-based inclusive startLine/endLine and lineNumbers).",
+			signature: "(pathOrArgs: string | { path: string; startLine?: number; endLine?: number; maxBytes?: number; lineNumbers?: boolean }, opts?: { startLine?: number; endLine?: number; maxBytes?: number; lineNumbers?: boolean }): Promise<string>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string", description: "File path (relative to cwd or absolute)" },
+					startLine: { type: "integer", minimum: 1 },
+					endLine: { type: "integer", minimum: 1 },
+					maxBytes: { type: "integer", minimum: 1 },
+					lineNumbers: { type: "boolean" },
+				},
+				required: ["path"],
+			},
+			outputSchema: { type: "string" },
+			run: (args) => execRead(currentCwd(), args),
+			mapPositional: (p, opts) => ({ path: p, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "readJson",
+			namespace: "fs",
+			description: "Read and parse a JSON file.",
+			signature: "(pathOrArgs: string | { path: string }): Promise<unknown>",
+			inputSchema: {
+				type: "object",
+				properties: { path: { type: "string" } },
+				required: ["path"],
+			},
+			run: (args) => execReadJson(currentCwd(), args),
+			mapPositional: (p) => ({ path: p }),
+		},
+		{
+			name: "write",
+			namespace: "fs",
+			description: "Write or append UTF-8 content to a file, auto-creating parent directories.",
+			signature: "(pathOrArgs: string | { path: string; content: string; append?: boolean }, content?: string, opts?: { append?: boolean }): Promise<{ path: string; bytes: number }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					content: { type: "string" },
+					append: { type: "boolean" },
+				},
+				required: ["path", "content"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: { path: { type: "string" }, bytes: { type: "integer" } },
+				required: ["path", "bytes"],
+			},
+			run: (args) => execWrite(currentCwd(), args),
+			mapPositional: (p, content, opts) => ({ path: p, content, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "edit",
+			namespace: "fs",
+			description: "Replace exact text in a file (supports positional edit(path, oldText, newText, opts?) or object args).",
+			signature: "(pathOrArgs: string | { path: string; oldText: string; newText: string; replaceAll?: boolean }, oldText?: string, newText?: string, opts?: { replaceAll?: boolean }): Promise<{ path: string; replacements: number; linesBefore: number; linesAfter: number }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					oldText: { type: "string" },
+					newText: { type: "string" },
+					replaceAll: { type: "boolean" },
+				},
+				required: ["path", "oldText", "newText"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					replacements: { type: "integer" },
+					linesBefore: { type: "integer" },
+					linesAfter: { type: "integer" },
+				},
+				required: ["path", "replacements", "linesBefore", "linesAfter"],
+			},
+			run: (args) => execEdit(currentCwd(), args),
+			mapPositional: (p, oldText, newText, opts) => ({
+				path: p,
+				oldText,
+				newText,
+				...(isPlainObject(opts) ? opts : {}),
+			}),
+		},
+		{
+			name: "ls",
+			namespace: "fs",
+			description: "List directory entries sorted by name.",
+			signature: "(dirOrArgs?: string | { path?: string; all?: boolean }, opts?: { all?: boolean }): Promise<Array<{ name: string; type: 'file' | 'dir' | 'symlink' | 'other'; size: number }>>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					all: { type: "boolean" },
+				},
+			},
+			outputSchema: {
+				type: "array",
+				items: {
+					type: "object",
+					properties: {
+						name: { type: "string" },
+						type: { type: "string" },
+						size: { type: "integer" },
+					},
+				},
+			},
+			run: (args) => execLs(currentCwd(), args),
+			mapPositional: (p, opts) => ({ path: p, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "glob",
+			namespace: "fs",
+			description: "Find file paths matching a glob pattern using ripgrep when available.",
+			signature: "(patternOrArgs: string | { pattern: string; cwd?: string; limit?: number; hidden?: boolean }, opts?: { cwd?: string; limit?: number; hidden?: boolean }): Promise<string[]>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					pattern: { type: "string" },
+					cwd: { type: "string" },
+					limit: { type: "integer", minimum: 1 },
+					hidden: { type: "boolean" },
+				},
+				required: ["pattern"],
+			},
+			outputSchema: { type: "array", items: { type: "string" } },
+			run: (args, ctx) => execGlob(currentCwd(), args, ctx.signal),
+			mapPositional: (pattern, opts) => ({ pattern, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "grep",
+			namespace: "fs",
+			description: "Search file contents with ripgrep (--json); supports optional contextLines (0..10) and filesOnly=true.",
+			signature: "(patternOrArgs: string | { pattern: string; path?: string; glob?: string; fixedStrings?: boolean; ignoreCase?: boolean; limit?: number; filesOnly?: boolean; contextLines?: number }, opts?: { path?: string; glob?: string; fixedStrings?: boolean; ignoreCase?: boolean; limit?: number; filesOnly?: boolean; contextLines?: number }): Promise<string[] | { matches: Array<{ file: string; line: number; text: string; before?: string[]; after?: string[] }>; files: string[]; totalMatches: number; truncated: boolean }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					pattern: { type: "string" },
+					path: { type: "string" },
+					glob: { type: "string" },
+					fixedStrings: { type: "boolean" },
+					ignoreCase: { type: "boolean" },
+					limit: { type: "integer", minimum: 1 },
+					filesOnly: { type: "boolean" },
+					contextLines: { type: "integer", minimum: 0, maximum: 10 },
+				},
+				required: ["pattern"],
+			},
+			run: (args, ctx) => execGrep(currentCwd(), args, ctx.signal),
+			mapPositional: (pattern, opts) => ({ pattern, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "distill",
+			namespace: "codemode",
+			description: "Summarize large JSON arrays/objects, JSONL, or multi-line logs into schema, counts, 2-3 samples, and all error lines.",
+			signature: "(dataOrArgs: unknown, opts?: { sampleSize?: number; maxErrors?: number }): Promise<Record<string, unknown>>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					data: { description: "Array, object, JSON/JSONL string, or raw log text" },
+					sampleSize: { type: "integer", minimum: 1, maximum: 10 },
+					maxErrors: { type: "integer", minimum: 1, maximum: 200 },
+				},
+				required: ["data"],
+			},
+			run: (args) => Promise.resolve(execDistill(args)),
+			mapPositional: (data, opts) => ({ data, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "bash",
+			namespace: "shell",
+			description: "Run a shell command in Git Bash (or PowerShell fallback) with 1 MiB output cap and timeout protection.",
+			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; env?: Record<string, string> }, opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ stdout: string; stderr: string; exitCode: number; wallMs: number; truncated: boolean; fullOutputPath?: string }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					cwd: { type: "string" },
+					timeoutMs: { type: "integer", minimum: 1 },
+					env: { type: "object" },
+				},
+				required: ["command"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: {
+					stdout: { type: "string" },
+					stderr: { type: "string" },
+					exitCode: { type: "integer" },
+					wallMs: { type: "integer" },
+					truncated: { type: "boolean" },
+					fullOutputPath: { type: "string" },
+				},
+				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
+			},
+			run: (args, ctx) => execBash(currentCwd(), args, ctx.signal),
+			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "pwsh",
+			namespace: "shell",
+			description: "Run a PowerShell command (prefers pwsh 7, falls back to Windows PowerShell) with UTF-8 no-BOM and 1 MiB output cap.",
+			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; env?: Record<string, string> }, opts?: { cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ stdout: string; stderr: string; exitCode: number; wallMs: number; truncated: boolean; fullOutputPath?: string }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					cwd: { type: "string" },
+					timeoutMs: { type: "integer", minimum: 1 },
+					env: { type: "object" },
+				},
+				required: ["command"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: {
+					stdout: { type: "string" },
+					stderr: { type: "string" },
+					exitCode: { type: "integer" },
+					wallMs: { type: "integer" },
+					truncated: { type: "boolean" },
+					fullOutputPath: { type: "string" },
+				},
+				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
+			},
+			run: (args, ctx) => execPwsh(currentCwd(), args, ctx.signal),
+			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "python",
+			namespace: "shell",
+			description: "Run Python code directly via UTF-8 stdin with no shell quoting or BOM.",
+			signature: "(codeOrArgs: string | { code: string; args?: string[]; cwd?: string; timeoutMs?: number; env?: Record<string, string> }, opts?: { args?: string[]; cwd?: string; timeoutMs?: number; env?: Record<string, string> }): Promise<{ stdout: string; stderr: string; exitCode: number; wallMs: number; truncated: boolean; fullOutputPath?: string }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					code: { type: "string" },
+					args: { type: "array", items: { type: "string" } },
+					cwd: { type: "string" },
+					timeoutMs: { type: "integer", minimum: 1 },
+					env: { type: "object" },
+				},
+				required: ["code"],
+			},
+			outputSchema: {
+				type: "object",
+				properties: {
+					stdout: { type: "string" },
+					stderr: { type: "string" },
+					exitCode: { type: "integer" },
+					wallMs: { type: "integer" },
+					truncated: { type: "boolean" },
+					fullOutputPath: { type: "string" },
+				},
+				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
+			},
+			run: (args, ctx) => execPython(currentCwd(), args, ctx.signal),
+			mapPositional: (code, opts) => ({ code, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "astOutline",
+			namespace: "ast",
+			description: "Tree-sitter AST outline of a file or directory via native ast-grep CLI (no PowerShell quoting).",
+			signature: "(pathOrArgs?: string | { path?: string; items?: 'structure'|'exports'|'imports'|'all'; view?: 'names'|'signatures'|'digest'|'expanded'; match?: string; type?: string; pubMembers?: boolean }, opts?: object): Promise<string>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					items: { type: "string" },
+					view: { type: "string" },
+					match: { type: "string" },
+					type: { type: "string" },
+					pubMembers: { type: "boolean" },
+				},
+			},
+			run: (args, ctx) => execAstOutline(currentCwd(), args, ctx.signal),
+			mapPositional: (p, opts) => ({ path: p || ".", ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "astSearch",
+			namespace: "ast",
+			description: "Structural AST search via native ast-grep CLI returning compact file:line matches (zero comment/string noise).",
+			signature: "(patternOrArgs: string | { pattern: string; lang?: string; path?: string; limit?: number }, opts?: { lang?: string; path?: string; limit?: number }): Promise<{ matches: Array<{ file: string; line: number; endLine: number; text: string }>; files: string[]; totalMatches: number; truncated: boolean }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					pattern: { type: "string" },
+					lang: { type: "string" },
+					path: { type: "string" },
+					limit: { type: "integer", minimum: 1 },
+				},
+				required: ["pattern"],
+			},
+			run: (args, ctx) => execAstSearch(currentCwd(), args, ctx.signal),
+			mapPositional: (pattern, opts) => ({ pattern, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "astRewrite",
+			namespace: "ast",
+			description: "Structural AST codemod via native ast-grep CLI (dry-run preview by default; pass apply: true to write in-place).",
+			signature: "(patternOrArgs: string | { pattern: string; rewrite: string; lang?: string; path?: string; apply?: boolean }, rewrite?: string, opts?: { lang?: string; path?: string; apply?: boolean }): Promise<{ applied: boolean; exitCode: number; wallMs: number; output: string }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					pattern: { type: "string" },
+					rewrite: { type: "string" },
+					lang: { type: "string" },
+					path: { type: "string" },
+					apply: { type: "boolean" },
+				},
+				required: ["pattern", "rewrite"],
+			},
+			run: (args, ctx) => execAstRewrite(currentCwd(), args, ctx.signal),
+			mapPositional: (pattern, rewrite, opts) => ({ pattern, rewrite, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "astScan",
+			namespace: "ast",
+			description: "Run relational YAML ast-grep rules (has/inside/not + stopBy: end) via native ast-grep scan --inline-rules.",
+			signature: "(ruleYamlOrArgs: string | { ruleYaml: string; path?: string; limit?: number }, opts?: { path?: string; limit?: number }): Promise<{ matches: Array<{ ruleId: string; file: string; line: number; endLine: number; text: string }>; files: string[]; totalMatches: number; truncated: boolean }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					ruleYaml: { type: "string" },
+					path: { type: "string" },
+					limit: { type: "integer", minimum: 1 },
+				},
+				required: ["ruleYaml"],
+			},
+			run: (args, ctx) => execAstScan(currentCwd(), args, ctx.signal),
+			mapPositional: (ruleYaml, opts) => ({ ruleYaml, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "astExtract",
+			namespace: "ast",
+			description: "Extract exact symbol/method bodies (with #[...] attributes/doc-comments, Type::method support, and .svelte <script> support) with L-line numbers.",
+			signature: "(pathOrArgs: string | { path: string; names: string | string[]; maxLinesPerSymbol?: number; includeDocs?: boolean; includeFields?: boolean }, names?: string | string[], opts?: { maxLinesPerSymbol?: number; includeDocs?: boolean; includeFields?: boolean }): Promise<{ file: string; matches: Array<{ name: string; qualifiedName: string; symbolType: string; startLine: number; endLine: number; code: string }>; notFound: string[] }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					path: { type: "string" },
+					names: { description: "Symbol name or array of names (e.g. 'Accounts::new', 'send_message')" },
+					maxLinesPerSymbol: { type: "integer", minimum: 20, maximum: 800 },
+					includeDocs: { type: "boolean" },
+					includeFields: { type: "boolean" },
+				},
+				required: ["path", "names"],
+			},
+			run: (args, ctx) => execAstExtract(currentCwd(), args, ctx.signal),
+			mapPositional: (p, names, opts) => ({ path: p, names, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "runQuiet",
+			namespace: "shell",
+			description: "Run a 10-175s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash selection, stripping compile noise.",
+			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }, opts?: { cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }): Promise<{ ok: boolean; exitCode: number; shellUsed: string; wallMs: number; totalLines: number; summary?: string[]; errors?: string[]; tail?: string[] }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					cwd: { type: "string" },
+					timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+					maxLines: { type: "integer", minimum: 5 },
+					shell: { type: "string", enum: ["auto", "pwsh", "bash"] },
+				},
+				required: ["command"],
+			},
+			run: (args, ctx) => execRunQuiet(currentCwd(), args, ctx.signal),
+			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+	];
+
+	const tools = toolSpecs.map((spec) => ({
+		name: spec.name,
+		namespace: spec.namespace,
+		description: spec.description,
+		inputSchema: spec.inputSchema,
+		...(spec.outputSchema ? { outputSchema: spec.outputSchema } : {}),
+		execute: (args, ctx) => spec.run(isPlainObject(args) ? args : spec.mapPositional(args), ctx),
+	}));
+
+	const globals = toolSpecs.map((spec) => ({
+		name: spec.name,
+		description: spec.description,
+		signature: spec.signature,
+		spread: true,
+		execute: (rawArgs, ctx) => spec.run(normalizePositionalOrObject(rawArgs, spec.mapPositional), ctx),
+	}));
+
+	const bashSpec = toolSpecs.find((s) => s.name === "bash");
+	globals.push({
+		name: "sh",
+		description: "Alias for bash().",
+		signature: bashSpec.signature,
+		spread: true,
+		execute: (rawArgs, ctx) => bashSpec.run(normalizePositionalOrObject(rawArgs, bashSpec.mapPositional), ctx),
+	});
+
+	const pythonSpec = toolSpecs.find((s) => s.name === "python");
+	globals.push({
+		name: "py",
+		description: "Alias for python().",
+		signature: pythonSpec.signature,
+		spread: true,
+		execute: (rawArgs, ctx) => pythonSpec.run(normalizePositionalOrObject(rawArgs, pythonSpec.mapPositional), ctx),
+	});
+
+	return { tools, globals, specs: toolSpecs };
+}

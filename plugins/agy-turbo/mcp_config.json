@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "repl": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/server.mjs"
+      ],
+      "tools": {
+        "execute": {
+          "eager": true
+        },
+        "search_tools": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

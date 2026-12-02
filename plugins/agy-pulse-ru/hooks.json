@@ -1,0 +1,11 @@
+{
+  "agy-pulse-ru-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/apply-ru-patch.mjs --hook",
+        "timeout": 3
+      }
+    ]
+  }
+}
