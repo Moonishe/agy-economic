@@ -4,6 +4,24 @@
 
 ---
 
+## Ожидаемая экономия по нашим замерам
+
+Оценки сняты по реальной длинной сессии разработки (`1 063` шагов ответа модели, `3 828` шагов истории, `27,04M` свежих input-токенов, `250,07M` cache-read, `1 570` `read_file`, `131` `apply_edits`, `112` сборочных `run_command`):
+
+| Что оптимизировано | Проблема в базовом сетапе | Оценка эффекта |
+| :--- | :--- | :--- |
+| **Синхронные сборки (`run_quiet`, до `175s`, авто `pwsh`/`bash`)** | `104` сборки уходили в фон `run_command` (>10s) → `25` реактивных `<SYSTEM_MESSAGE>` сожгли **`5,70M` свежих токенов (`21,1%`)** + `41` ход `manage_task` | **−15–21% свежих токенов** и убирает фоновый поллинг |
+| **Авто-`bestEffort: true` (`apply-edits-guard`)** | `25` из `131` (`19,1%`) батчей `apply_edits` откатывались целиком (`Atomic edit aborted`), перегенерируя по `4–6K` output-токенов | **−15–20% повторных output-токенов** и лишних ходов на правках |
+| **Отключение лишних плагинов + сжатие `AGENTS.md`** | Системный префикс раздувался с `14,4K` до `25,7K` токенов (`+11,3K` на каждом шаге) | **−4,5–5,5K токенов префикса** (`~4,5–5,5M` cache-read на 1 000 ходов) |
+| **`read_file <=400` + `quick_outline` + `astOutline`/`astExtract`/`astScan`** | `336` лишних дроблений одного файла в одном ходе (`<=200` строк) + слепые чтения гигантов | **−15–25% лишних ходов**, окно медленнее пухнет до `/compact` |
+| **Единая модель для Plan и Execute *(опционально в `config.json`)*** | Разные `orchestratorModel` / `orchestratorExecutorModel` дали `81` смену модели и **`10,54M` свежих токенов (`39,0%`)** | До **−39% свежих токенов** дополнительно при выравнивании моделей |
+
+**Итого на реальной разработке:**
+- **Только за счёт комплекта плагинов (`agy-turbo` + `agy-fast`):** примерно **−20–35% свежих токенов**, **−15–25% лишних ходов** и заметно дольше жизнь контекста до `/compact`.
+- **В паре с единой моделью (без смены модели на Plan ↔ Execute):** суммарно **до −55–65% свежих токенов** (~в 2–2.5× меньше сжигаемых свежих токенов на длинных сессиях).
+
+---
+
 ## Что внутри
 
 ### 1. [`plugins/agy-turbo`](./plugins/agy-turbo) — Code Mode, тихие сборки, AST и защита контекста
@@ -32,8 +50,10 @@
   - Маршрутизация сборок `10–300s` в синхронный `runQuiet` / `run_checks`.
   - Удалён дубликат `Quick Schemas` из правил (`−1,4K` символов с каждого префикса).
 
-### 3. [`plugins/agy-pulse-ru`](./plugins/agy-pulse-ru) — русификатор (`RU ⇄ EN`) для Antigravity Pulse
-- Отдельный лёгкий плагин-патчер (не содержит проприетарного кода самого `antigravity-pulse`, патчит только уже установленную пользователем локальную копию в `~/.gemini/tools/context-capsule-payload.js` и распакованный `preload.js`).
+### 3. [`plugins/agy-pulse-ru`](./plugins/agy-pulse-ru) + интеграция с [Antigravity Pulse](https://github.com/akelabs/antigravity-pulse)
+- **[Antigravity Pulse](https://github.com/akelabs/antigravity-pulse)** — нативная капсула телеметрии прямо в нижней строке композера рядом с `Turbo` (`⚡ tok/s`, заполнение контекста от реального потолка модели, процент попадания в KV-кэш, 5-часовая квота и предупреждение при `≥85%`).
+- **`plugins/agy-pulse-ru`** — отдельный плагин-русификатор (`RU ⇄ EN`, по умолчанию `RU`), который автоматически переводит локально установленный `Antigravity Pulse` и поддерживает распакованный `resources/app/dist/preload.js` (например, поверх `Rudex`).
+- *Примечание по лицензии:* сам код `Antigravity Pulse` распространяется авторами под `All rights reserved` без права рехостинга, поэтому он **не хранится в этом репозитории**, а скачивается напрямую из официального релиза `akelabs/antigravity-pulse` при запуске `install.ps1 -WithPulse`.
 
 ---
 
@@ -44,10 +64,14 @@
 ```powershell
 git clone https://github.com/Moonishe/agy-economic.git
 cd agy-economic
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithAstGrep
+
+# Полная установка: agy-turbo + agy-fast + ast-grep CLI + официальный Antigravity Pulse + русификатор agy-pulse-ru
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -WithAstGrep -WithPulse
 ```
 
-После установки перезапусти **Google Antigravity**.
+*(Без установки Antigravity Pulse: `.\install.ps1 -WithAstGrep`.)*
+
+После установки **полностью перезапусти Google Antigravity**.
 
 ### Проверка тестов `agy-turbo`
 ```powershell

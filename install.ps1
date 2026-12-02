@@ -1,10 +1,11 @@
-<#
+﻿<#
 agy-economic - installer for Google Antigravity (Windows PowerShell).
 Installs agy-turbo, agy-fast, and agy-pulse-ru into %USERPROFILE%\.gemini\config\plugins\
 and installs npm dependencies for agy-turbo.
 #>
 param(
     [switch]$WithAstGrep,
+    [switch]$WithPulse,
     [switch]$SkipPulseRu
 )
 
@@ -36,6 +37,27 @@ npm --prefix (Join-Path $PluginsDst 'agy-turbo') install --omit=dev
 if ($WithAstGrep) {
     Write-Host "[*] Installing @ast-grep/cli globally..." -ForegroundColor Cyan
     npm install -g @ast-grep/cli
+}
+
+if ($WithPulse) {
+    Write-Host "[*] Fetching official Antigravity Pulse payload from upstream release..." -ForegroundColor Cyan
+    $toolsDir = Join-Path $HOME '.gemini\tools'
+    New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+    $baseUrl = 'https://github.com/akelabs/antigravity-pulse/releases/latest/download'
+    Invoke-WebRequest "$baseUrl/install-context-capsule.js" -OutFile (Join-Path $toolsDir 'install-context-capsule.js') -UseBasicParsing
+    Invoke-WebRequest "$baseUrl/context-capsule-payload.js" -OutFile (Join-Path $toolsDir 'context-capsule-payload.js') -UseBasicParsing
+
+    $unpackedPreload = Join-Path $env:LOCALAPPDATA 'Programs\antigravity\resources\app\dist\preload.js'
+    if (Test-Path $unpackedPreload) {
+        Write-Host "[*] Detected unpacked Antigravity preload.js — applying Pulse + RU patch..." -ForegroundColor Cyan
+        node (Join-Path $PluginsDst 'agy-pulse-ru\scripts\apply-ru-patch.mjs')
+    } else {
+        Write-Host "[*] Running official Antigravity Pulse installer for app.asar..." -ForegroundColor Cyan
+        node (Join-Path $toolsDir 'install-context-capsule.js')
+        if (-not $SkipPulseRu) {
+            node (Join-Path $PluginsDst 'agy-pulse-ru\scripts\apply-ru-patch.mjs')
+        }
+    }
 }
 
 $cfgPath = Join-Path $HOME '.gemini\config\config.json'
