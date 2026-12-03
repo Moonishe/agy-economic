@@ -4,10 +4,10 @@
 
 | Task | Preferred Tool | Why |
 | :--- | :--- | :--- |
-| `1–2` small reads (`<=300` lines / targeted range) or 1 simple edit | Built-in `read_file` / `edit_file` | ~7ms local, 0 MCP overhead |
+| `1–2` small reads (`<=300` lines / targeted range) or 1 simple edit | Built-in `read_file` / `edit_file` | ~7ms local, 0 MCP overhead (pack `>=3` reads in 1 turn or `repl_execute`) |
 | Independent parallel searches, outlines, multi-file edits, or checks | `agy-fast` (`batch_search`, `quick_outline`, `apply_edits`, `run_checks`) | 1 review for N parallel ops |
-| **`10–175s` builds/tests** (`cargo check/test/clippy`, `npm run check/build`, `tsc`, `vitest`, `svelte-check`) | **`mcp_agy-turbo_repl_run_quiet`** (auto `pwsh`/`bash`, `175s` default) | Synchronous (prevents async `run_command` `<SYSTEM_MESSAGE>` KV-cache drops); strips compile noise |
-| **Multi-step chains** (`find -> parse -> edit -> test`), **code analysis across `>=3` files**, **AST outline/search/scan/extract/codemod** (`astOutline`/`astSearch`/`astScan`/`astExtract`/`astRewrite`), **distilling `>2 KB` logs/JSON** (`distill`), **UTF-8 `python(...)`**, or **lazy MCP calls** | **`mcp_agy-turbo_repl_execute`** (pass `toolSummary` + `cwd`, `timeoutMs` up to `300000`) | Collapses 3–20 turns into 1; keeps raw dumps out of context |
+| **`10–175s` builds/tests** (incremental `cargo check/test`, `npm run check/build`, `tsc`, `vitest`, `svelte-check`) | **`mcp_agy-turbo_repl_run_quiet`** (`175s` cap; for `>175s` cold `cargo`/full builds use `run_command`) | Synchronous (prevents async `<SYSTEM_MESSAGE>` cache drops; stays under 180s MCP limit) |
+| **Multi-step chains** (`find -> parse -> edit -> test`), **code analysis/reads across `>=3` files**, **AST outline/search/scan/extract/codemod** (`astOutline`/`astSearch`/`astScan`/`astExtract`/`astRewrite`), **distilling `>2 KB` logs/JSON** (`distill`), **UTF-8 `python(...)`**, or **lazy MCP calls** | **`mcp_agy-turbo_repl_execute`** (60s default, `timeoutMs` up to `175000`; pass `toolSummary` + `cwd`) | Collapses 3–20 turns into 1; keeps raw dumps out of context |
 | Discovering lazy/plugin MCP signatures | **`mcp_agy-turbo_repl_search_tools`** | Zero-spawn BM25 lookup |
 | Single `<10s` shell cmd or long-running daemon/server (`IsDaemon: true`) | Built-in `run_command` | Direct execution (never use for 10–175s builds that go async) |
 

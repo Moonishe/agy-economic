@@ -16,11 +16,12 @@ import { buildLocalTools, execRunQuiet } from "./tools-local.mjs";
 const EXECUTE_DESCRIPTION = [
 	"Run multi-step JavaScript inside a sandboxed Pi 1.0 QuickJS WASM VM with Claude Code `$` shell and file ergonomics.",
 	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences).",
-	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}`.',
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-175s builds or `run_command` for >175s).',
+	"Batch >=3 file/snippet reads (`read`, `readJson`, `grep`) in one call instead of dripping `read_file` across turns.",
 	"Globals: `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
 	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
 	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
-	"runQuiet(cmd, opts?) (auto pwsh/bash, 175s default), distill(data, opts?), bash(cmd, opts?), pwsh(cmd, opts?), python(code, opts?)/py(...),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash, 175s cap), distill(data, opts?), bash(cmd, opts?), pwsh(cmd, opts?), python(code, opts?)/py(...),",
 	"tools.<name>(args), ALL_TOOLS, searchTools(q, opts?), describeTool(name), describeNamespace(ns),",
 	"text(val), image(val), console.*, exit(), store(k, v)/load(k),",
 	"mcp.{listServers,connect,disconnect,call,listResources,readResource}.",
@@ -34,7 +35,7 @@ const SEARCH_DESCRIPTION = [
 ].join(" ");
 
 const RUN_QUIET_DESCRIPTION =
-	"Run a 10-175s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops.";
+	"Run a 10-175s build/test command (incremental cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops. Host MCP hard-times out at 180s: for >175s commands (cold cargo test, full Tauri release build), use run_command instead.";
 
 let currentRoots = [];
 let defaultCwd = process.cwd();
@@ -113,8 +114,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 					timeoutMs: {
 						type: "integer",
 						minimum: 100,
-						maximum: 300000,
-						description: "Execution deadline in ms (default 60000, max 300000).",
+						maximum: 175000,
+						description: "Execution deadline in ms (default 60000, max 175000 due to 180s host MCP cap).",
 					},
 					maxOutputChars: {
 						type: "integer",
@@ -162,7 +163,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 				properties: {
 					command: { type: "string", description: "Shell command (PowerShell or Bash auto-detected)." },
 					cwd: { type: "string", description: "Working directory override." },
-					timeoutMs: { type: "integer", minimum: 1000, maximum: 300000, description: "Timeout in ms (default 175000)." },
+					timeoutMs: { type: "integer", minimum: 1000, maximum: 175000, description: "Timeout in ms (default/max 175000 due to 180s host MCP cap)." },
 					shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
 					maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
 				},
