@@ -303,9 +303,29 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(parsedDense.decision, "allow");
 		assert.ok(parsedDense.overwrite.EndLine >= 10 && parsedDense.overwrite.EndLine < 80);
 
-		// Explicit StartLine -> untouched allow
+		// Explicit StartLine + EndLine within <400 lines -> untouched allow
 		const rExplicit = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 50, EndLine: 120 } } }));
 		assert.deepEqual(JSON.parse(rExplicit.stdout), { decision: "allow" });
+
+		// Wide explicit range (e - s + 1 >= 400, e.g. 1..400 = 400 lines) -> capped to s..s+299
+		const rWide = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 1, EndLine: 400 } } }));
+		assert.deepEqual(JSON.parse(rWide.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 300 } });
+
+		// StartLine-only read on 500-line file (totalLines - s + 1 >= 400) -> capped to s + 399
+		const big500 = path.join(workDir, "huge500.txt");
+		await fsp.writeFile(big500, Array.from({ length: 500 }, (_, i) => `${i}: ${"z".repeat(40)}`).join("\n"), "utf8");
+		const rStartOnly = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: big500, StartLine: 50 } } }));
+		assert.deepEqual(JSON.parse(rStartOnly.stdout), { decision: "allow", overwrite: { StartLine: 50, EndLine: 449 } });
+
+		// StartLine-only near EOF (<400 remaining lines) -> untouched allow
+		const rStartNearEof = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: big500, StartLine: 200 } } }));
+		assert.deepEqual(JSON.parse(rStartNearEof.stdout), { decision: "allow" });
+
+		// Missing trailing newline at exact triggerLines (310 lines, 309 \n) -> capped 1..250
+		const noTrail = path.join(workDir, "notrail.txt");
+		await fsp.writeFile(noTrail, Array.from({ length: 310 }, (_, i) => `${i}: ${"n".repeat(45)}`).join("\n"), "utf8");
+		const rNoTrail = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: noTrail } } }));
+		assert.deepEqual(JSON.parse(rNoTrail.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 250 } });
 
 		// Exempt SKILL.md & binary PNG & malformed JSON -> allow
 		const skillDoc = path.join(workDir, "SKILL.md");
@@ -388,7 +408,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			env,
 		);
 		const outCol = JSON.parse(rCol1.stdout);
-		assert.equal(outCol.injectSteps[0].systemMessage.systemMessage, "");
+		assert.match(outCol.injectSteps[0].systemMessage.systemMessage, /KV-cache dropped/);
 		assert.match(outCol.injectSteps[0].systemMessage.metadata.user_markdown, /0%/);
 		assert.match(outCol.injectSteps[0].systemMessage.metadata.user_markdown, /60K/);
 
@@ -397,6 +417,41 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			JSON.parse(runContextGuard(JSON.stringify({ conversationId: convCollapse, transcriptPath: collapseTranscript, initialNumSteps: 16 }), env).stdout),
 			{},
 		);
+
+		// Proactive modelName switch detection at >=80K
+		const convSwitch = "conv-switch-test";
+		const switchTranscript = path.join(tmpRoot, "switch.jsonl");
+		await fsp.writeFile(
+			switchTranscript,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", model: "gemini-4-neon-medium", input_tokens: 5000, cache_read_tokens: 100000 })}\n`,
+			"utf8",
+		);
+		const rSwitch = runContextGuard(
+			JSON.stringify({
+				conversationId: convSwitch,
+				transcriptPath: switchTranscript,
+				initialNumSteps: 20,
+				modelName: "gemini-4-hydrogen-medium",
+			}),
+			env,
+		);
+		const outSwitch = JSON.parse(rSwitch.stdout);
+		assert.match(outSwitch.injectSteps[0].systemMessage.systemMessage, /Model switched/);
+		assert.match(outSwitch.injectSteps[0].systemMessage.metadata.user_markdown, /gemini-4-hydrogen-medium/);
+
+		// >=3 collapses at >=150K within 50 steps -> /compact warning
+		const convHeavy = "conv-heavy-collapse";
+		const heavyTranscript = path.join(tmpRoot, "heavy-collapse.jsonl");
+		await fsp.writeFile(
+			heavyTranscript,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", model: "gemini-4-neon-medium", input_tokens: 160000, cache_read_tokens: 0 })}\n`,
+			"utf8",
+		);
+		runContextGuard(JSON.stringify({ conversationId: convHeavy, transcriptPath: heavyTranscript, initialNumSteps: 10 }), env);
+		runContextGuard(JSON.stringify({ conversationId: convHeavy, transcriptPath: heavyTranscript, initialNumSteps: 25 }), env);
+		const rHeavy3 = runContextGuard(JSON.stringify({ conversationId: convHeavy, transcriptPath: heavyTranscript, initialNumSteps: 40 }), env);
+		const outHeavy3 = JSON.parse(rHeavy3.stdout);
+		assert.match(outHeavy3.injectSteps[0].systemMessage.systemMessage, /\/compact/);
 
 		// SessionStart emits zero-token Turbo Monitor pill for main chats, {} for subagents
 		const rSessMain = runContextGuard(JSON.stringify({ hookEventName: "SessionStart", conversationId: convId }), env);
@@ -541,19 +596,6 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(resOrphan.timedOut, true);
 		assert.ok(resOrphan.wallMs < 5000, `orphan pipe-holder took too long: ${resOrphan.wallMs}ms`);
 		if (resOrphan.fullOutputPath) await fsp.rm(resOrphan.fullOutputPath, { force: true });
-
-		// external-models-guard: protects max_tokens >= 16384 & reasoning_effort on heavy subq-savant-1.4 calls
-		const runExtGuard = (stdinText) =>
-			spawnSync(process.execPath, [path.join(pluginRoot, "hooks", "external-models-guard.mjs")], {
-				input: stdinText,
-				encoding: "utf8",
-			});
-		const eg1 = JSON.parse(runExtGuard(JSON.stringify({ toolCall: { args: { model: "subq-savant-1.4", max_tokens: 4000, file_paths: ["a", "b"], prompt: "hi" } } })).stdout);
-		assert.deepEqual(eg1, { decision: "allow", overwrite: { max_tokens: 16384, reasoning_effort: "medium" } });
-		const eg2 = JSON.parse(runExtGuard(JSON.stringify({ toolCall: { args: { model: "gpt-6.2-astra-free", max_tokens: 4000, file_paths: ["a", "b"], prompt: "hi" } } })).stdout);
-		assert.deepEqual(eg2, { decision: "allow" });
-		const eg3 = JSON.parse(runExtGuard("{bad-json").stdout);
-		assert.deepEqual(eg3, { decision: "allow" });
 	});
 } finally {
 	await bridge.disconnectAll();

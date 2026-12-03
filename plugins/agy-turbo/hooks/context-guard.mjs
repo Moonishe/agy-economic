@@ -124,6 +124,13 @@ function formatK(tokens) {
 	return `${Math.round(tokens / 1000)}K`;
 }
 
+function normalizeModelName(name) {
+	if (typeof name !== "string") return "";
+	const s = name.trim().toLowerCase().replace(/^models\//, "");
+	if (!s || s === "auto") return "";
+	return s.replace(/[()\s_]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+}
+
 async function main() {
 	if (isDisabled()) {
 		process.stdout.write(EMPTY_JSON);
@@ -204,23 +211,41 @@ async function main() {
 	const prev = state[convId] || {};
 	const prevTotalCtx = Number(prev.totalCtx) || 0;
 	const prevModel = typeof prev.model === "string" ? prev.model : "";
+	const normPrevModel = normalizeModelName(prevModel);
+	const normUsageModel = normalizeModelName(usage.model);
+	const normPayloadModel = normalizeModelName(payload?.modelName);
 	const wasCompacted =
 		prevTotalCtx > 0 &&
 		prevTotalCtx - usage.totalCtx > 5000 &&
 		(prevTotalCtx - usage.totalCtx) / prevTotalCtx >= 0.25;
-	const modelSwitched =
-		Boolean(prevModel && usage.model && prevModel !== usage.model) && usage.totalCtx >= 80_000;
+
+	const proactiveSwitch =
+		Boolean(normPayloadModel && normUsageModel && normPayloadModel !== normUsageModel) &&
+		normPayloadModel !== normPrevModel &&
+		usage.totalCtx >= 80_000;
+	const reactiveSwitch =
+		!normPayloadModel &&
+		Boolean(normPrevModel && normUsageModel && normPrevModel !== normUsageModel) &&
+		usage.totalCtx >= 80_000;
+	const modelSwitched = proactiveSwitch || reactiveSwitch;
+	const switchFromModel = proactiveSwitch ? usage.model : prevModel;
+	const switchToModel = proactiveSwitch ? String(payload.modelName).trim() : usage.model;
+	const effectiveModel = normPayloadModel || normUsageModel || normPrevModel;
 
 	const prevLevel = wasCompacted ? 0 : Number(prev.level) || 0;
 	const prevCollapseStep = Number.isFinite(Number(prev.lastCollapseStep)) ? Number(prev.lastCollapseStep) : -999;
+	const prevHeavyCollapses = Array.isArray(prev.heavyCollapseSteps)
+		? prev.heavyCollapseSteps.filter((s) => Number.isFinite(s) && initialNumSteps - s <= 50)
+		: [];
 
 	if (targetLevel === 0 && !isCollapse && !modelSwitched) {
-		if (wasCompacted || prevTotalCtx !== usage.totalCtx || prevModel !== usage.model) {
+		if (wasCompacted || prevTotalCtx !== usage.totalCtx || normPrevModel !== effectiveModel) {
 			state[convId] = {
 				level: 0,
 				totalCtx: usage.totalCtx,
-				model: usage.model || prevModel,
+				model: effectiveModel,
 				lastCollapseStep: prev.lastCollapseStep,
+				heavyCollapseSteps: prevHeavyCollapses,
 				updatedAt: Date.now(),
 			};
 			saveStateAtomic(stateFile, state);
@@ -237,11 +262,18 @@ async function main() {
 		return;
 	}
 
+	const nextHeavyCollapses =
+		fireCollapse && usage.totalCtx >= 150_000
+			? [...prevHeavyCollapses, initialNumSteps]
+			: prevHeavyCollapses;
+	const repeatedHeavyCollapse = fireCollapse && nextHeavyCollapses.length >= 3;
+
 	state[convId] = {
 		level: Math.max(prevLevel, targetLevel),
 		totalCtx: usage.totalCtx,
-		model: usage.model || prevModel,
+		model: effectiveModel,
 		lastCollapseStep: fireCollapse ? initialNumSteps : prev.lastCollapseStep,
+		heavyCollapseSteps: nextHeavyCollapses,
 		updatedAt: Date.now(),
 	};
 	saveStateAtomic(stateFile, state);
@@ -252,7 +284,7 @@ async function main() {
 	const parts = [];
 	if (modelSwitched) {
 		parts.push(
-			`🔀 **Смена модели (${prevModel} → ${usage.model}) на ${ctxLabel}** — это сбрасывает KV-кэш. Держите 1 чат на одной модели или выносите тяжёлый шаг в субагент.`,
+			`🔀 **Смена модели (${switchFromModel} → ${switchToModel}) на ${ctxLabel}** — это сбрасывает KV-кэш. Держите 1 чат на одной модели или выносите тяжёлый шаг в субагент.`,
 		);
 	}
 	if (fireLevel) {
@@ -268,13 +300,27 @@ async function main() {
 			`❄️ **Сброс KV-кэша до ${usage.cachePct}% на ${ctxLabel}${modelNote}** — вероятна пауза >5 мин, смена модели или режим Plan. Держите чат на одной модели и используйте \`/compact\` на длинных ветках.`,
 		);
 	}
+	if (repeatedHeavyCollapse) {
+		parts.push(
+			`🚨 **Повторные сбросы кэша (${nextHeavyCollapses.length}× за 50 шагов на ≥150K)** — рекомендуется выполнить \`/compact\`.`,
+		);
+	}
+
+	let modelNote = "";
+	if (repeatedHeavyCollapse) {
+		modelNote = "[context-guard] Repeated KV-cache drops at >=150K. Suggest /compact to user; avoid exit_plan_mode or model switches.";
+	} else if (modelSwitched) {
+		modelNote = "[context-guard] Model switched at >=80K (KV-cache reset). Keep 1 model/chat; avoid exit_plan_mode.";
+	} else if (fireCollapse) {
+		modelNote = "[context-guard] KV-cache dropped. Avoid exit_plan_mode or model switches at >=80K; suggest /compact if context is high.";
+	}
 
 	process.stdout.write(
 		`${JSON.stringify({
 			injectSteps: [
 				{
 					systemMessage: {
-						systemMessage: "",
+						systemMessage: modelNote,
 						metadata: {
 							user_markdown: parts.join("\n"),
 						},

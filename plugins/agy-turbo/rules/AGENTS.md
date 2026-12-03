@@ -13,11 +13,11 @@
 
 - **Code Mode Globals** (async — always `await`, raw JS, no fences): `` $`cmd` ``, `$.pwsh`, `read`, `readJson`, `write`, `edit`, `ls`, `glob`, `grep`, `astOutline`, `astSearch`, `astRewrite`, `astScan`, `astExtract`, `runQuiet`, `distill`, `bash`/`sh`, `pwsh`, `python`/`py`, `store`/`load`, `searchTools`, `describeTool`, `mcp.{listServers,connect,call,disconnect,listResources,readResource}`.
 - Keep rarely used MCP servers lazy in `~/.gemini/config/codemode-mcp.json` or `plugins/agy-turbo/codemode-mcp.json` (0 prefix tokens).
-- **External models (`external-models`)**: `mcp.call("external-models", "start_external_task" / "get_external_task", ...)` runs heavy `subq-savant-1.4` jobs async inside `repl_execute` without hitting the `180s` `ask_external_model` timeout.
+- **External models (`external-models`)**: call `start_external_task` + `get_external_task({ job_ids, wait_seconds: 120 })` directly (no `schedule` polling; do not route through `repl_execute`).
 
 ## 2. Context Hygiene & KV-Cache Retention
 
-- **Silent `read_file` guard**: unbounded reads `>310` lines cap to `1..250`; wide explicit ranges `>=450` lines cap to `+300`. Use `astOutline` / `quick_outline` + targeted ranges instead of paging sequentially.
+- **Silent `read_file` guard**: unbounded reads `>310` lines cap to `1..250`; wide explicit ranges `>=400` lines cap to `+300` (`StartLine`-only reads cap to `+400`). Use `astOutline` / `quick_outline` + targeted ranges instead of paging sequentially.
 - **KV-Cache discipline**: keep **1 chat = 1 model** (never switch models/effort or bounce `enter_plan_mode`/`exit_plan_mode` mid-session — each switch at `>=80K` burns ~180K fresh tokens; write follow-up plans as text); avoid toggling plugins mid-chat; avoid backgrounding `<=10s` commands (`manage_task`) whose `<SYSTEM_MESSAGE>` breaks prefix cache; delegate heavy exploration (`>15K` raw tokens) or `>150K`-context image audits to a subagent (`Model: "flash"`, `<500`-word text report).
 - **Compaction anchor**: keep chats under ~65–85% of model ceiling; before `/compact`, leave a 4-line state anchor (modified files, last check, blockers, next step).
 

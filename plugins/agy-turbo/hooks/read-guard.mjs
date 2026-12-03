@@ -68,6 +68,58 @@ function resolveTargetPath(pathArg, cwd, workspacePaths) {
 	return path.normalize(p);
 }
 
+function countLinesUpTo(filepath, stopAtLines) {
+	let stat;
+	try {
+		stat = fs.statSync(filepath);
+	} catch {
+		return { totalLines: 0, reachedLimit: false };
+	}
+	if (!stat.isFile() || stat.size <= 0) return { totalLines: 0, reachedLimit: false };
+
+	let fd;
+	try {
+		fd = fs.openSync(filepath, "r");
+		const buf = Buffer.allocUnsafe(65536);
+		let newlines = 0;
+		let totalBytes = 0;
+		let lastByte = 0;
+		let firstChunk = true;
+
+		while (true) {
+			const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
+			if (bytesRead <= 0) break;
+			if (firstChunk) {
+				firstChunk = false;
+				const probeLen = Math.min(bytesRead, 4096);
+				if (buf.subarray(0, probeLen).includes(0)) return { totalLines: 0, reachedLimit: false };
+			}
+			totalBytes += bytesRead;
+			lastByte = buf[bytesRead - 1];
+			let idx = -1;
+			while ((idx = buf.indexOf(10, idx + 1)) !== -1 && idx < bytesRead) {
+				newlines += 1;
+				if (stopAtLines > 0 && newlines >= stopAtLines) {
+					return { totalLines: newlines, reachedLimit: true };
+				}
+			}
+		}
+
+		const totalLines = totalBytes === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+		return { totalLines, reachedLimit: false };
+	} catch {
+		return { totalLines: 0, reachedLimit: false };
+	} finally {
+		if (fd !== undefined) {
+			try {
+				fs.closeSync(fd);
+			} catch {
+				// Ignore close error
+			}
+		}
+	}
+}
+
 function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBytes }) {
 	let stat;
 	try {
@@ -87,6 +139,8 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 		fd = fs.openSync(filepath, "r");
 		const buf = Buffer.allocUnsafe(65536);
 		let newlines = 0;
+		let totalBytes = 0;
+		let lastByte = 0;
 		let firstChunk = true;
 
 		while (true) {
@@ -97,6 +151,8 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 				const probeLen = Math.min(bytesRead, 4096);
 				if (buf.subarray(0, probeLen).includes(0)) return 0;
 			}
+			totalBytes += bytesRead;
+			lastByte = buf[bytesRead - 1];
 			let idx = -1;
 			while ((idx = buf.indexOf(10, idx + 1)) !== -1 && idx < bytesRead) {
 				newlines += 1;
@@ -104,8 +160,11 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 			}
 		}
 
-		if (stat.size > denseBytes && newlines >= 4) {
-			const scaled = Math.floor((newlines + 1) * (minBytes / stat.size));
+		const totalLines = totalBytes === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
+		if (totalLines >= triggerLines) return capLines;
+
+		if (stat.size > denseBytes && totalLines >= 5) {
+			const scaled = Math.floor(totalLines * (minBytes / stat.size));
 			return Math.max(10, Math.min(capLines, scaled));
 		}
 		return 0;
@@ -161,15 +220,26 @@ async function main() {
 		if (isSet(args.StartLine) || isSet(args.EndLine)) {
 			const s = Math.max(1, Number.parseInt(String(args.StartLine ?? 1), 10) || 1);
 			const e = Number.parseInt(String(args.EndLine ?? 0), 10) || 0;
-			const maxRange = envInt("READ_GUARD_MAX_RANGE", 450, 100);
-			if (e > 0 && e - s >= maxRange) {
-				const base = path.basename(filepath).toLowerCase();
-				const ext = path.extname(base);
-				if (!EXEMPT_BASENAMES.has(base) && !EXEMPT_EXTS.has(ext)) {
+			const maxRange = envInt("READ_GUARD_MAX_RANGE", 400, 100);
+			const base = path.basename(filepath).toLowerCase();
+			const ext = path.extname(base);
+			const isExempt = EXEMPT_BASENAMES.has(base) || EXEMPT_EXTS.has(ext);
+			if (!isExempt) {
+				if (e > 0 && e - s + 1 >= maxRange) {
 					process.stdout.write(
 						`${JSON.stringify({ decision: "allow", overwrite: { StartLine: s, EndLine: s + 299 } })}\n`,
 					);
 					return;
+				}
+				if (e <= 0 && isSet(args.StartLine)) {
+					const { totalLines, reachedLimit } = countLinesUpTo(filepath, s + maxRange);
+					if (reachedLimit || totalLines - s + 1 >= maxRange) {
+						const cappedEnd = reachedLimit ? s + maxRange - 1 : Math.min(totalLines, s + maxRange - 1);
+						process.stdout.write(
+							`${JSON.stringify({ decision: "allow", overwrite: { StartLine: s, EndLine: cappedEnd } })}\n`,
+						);
+						return;
+					}
 				}
 			}
 			process.stdout.write(ALLOW_JSON);

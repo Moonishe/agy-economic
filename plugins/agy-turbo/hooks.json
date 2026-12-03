@@ -20,16 +20,6 @@
             "timeout": 2
           }
         ]
-      },
-      {
-        "matcher": "mcp_external-models_external-models_ask_external_model",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "node ./hooks/external-models-guard.mjs",
-            "timeout": 2
-          }
-        ]
       }
     ]
   },
