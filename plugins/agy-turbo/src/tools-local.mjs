@@ -387,6 +387,12 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 
 		const onAbort = () => {
 			aborted = true;
+			if (child.exitCode !== null) {
+				try { child.stdout?.destroy(); } catch {}
+				try { child.stderr?.destroy(); } catch {}
+				finishError(new Error("Command aborted"));
+				return;
+			}
 			void killChildTree(child).finally(() => {
 				try { child.stdout?.destroy(); } catch {}
 				try { child.stderr?.destroy(); } catch {}
@@ -1461,7 +1467,9 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 		const base = Math.max(1000, Math.min(Number(requested) || fallback, 170_000));
 		if (typeof getRemainingMs !== "function") return base;
 		const rem = getRemainingMs();
-		return Number.isFinite(rem) ? Math.max(1000, Math.min(base, rem - 6000)) : base;
+		if (!Number.isFinite(rem)) return base;
+		const margin = rem > 15_000 ? 6000 : Math.floor(rem * 0.2);
+		return Math.max(1000, Math.min(base, rem - margin));
 	};
 	const effSignal = (ctxSignal) => {
 		const ext = typeof getAbortSignal === "function" ? getAbortSignal() : undefined;
@@ -1733,7 +1741,8 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 				},
 				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
 			},
-			run: (args, ctx) => execPython(currentCwd(), args, ctx.signal),
+			run: (args, ctx) =>
+				execPython(currentCwd(), { ...args, timeoutMs: clampTimeout(args?.timeoutMs) }, effSignal(ctx.signal)),
 			mapPositional: (code, opts) => ({ code, ...(isPlainObject(opts) ? opts : {}) }),
 		},
 		{
@@ -1831,7 +1840,7 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 		{
 			name: "runQuiet",
 			namespace: "shell",
-			description: "Run a 10-175s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash selection, stripping compile noise.",
+			description: "Run a 10-165s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash selection, stripping compile noise.",
 			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }, opts?: { cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }): Promise<{ ok: boolean; exitCode: number; shellUsed: string; wallMs: number; totalLines: number; summary?: string[]; errors?: string[]; tail?: string[] }>",
 			inputSchema: {
 				type: "object",

@@ -86,6 +86,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 	const state = canAppend ? cached.state : createEmptyTranscriptState();
 	const startOffset = canAppend ? cached.offset : 0;
 	let nextOffset = startOffset;
+	let readFailed = false;
 
 	try {
 		const { lines, nextOffset: newOff } = readLinesFromOffset(tPath, startOffset, size);
@@ -170,7 +171,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 			}
 		}
 	} catch {
-		// Ignore read error
+		readFailed = true;
 	}
 
 	const { steps, totalFresh, totalCached, totalOut, modelSwitches, lastCompaction, lastTokPerSec, lastPlannerMs, burn } = state;
@@ -232,10 +233,12 @@ function parseTranscript(tPath, mtimeMs, size) {
 		recentSteps: steps.slice(-20),
 	};
 
-	parsedCache.set(tPath, { mtimeMs, size, offset: nextOffset, state, data });
-	if (parsedCache.size > 20) {
-		const firstKey = parsedCache.keys().next().value;
-		parsedCache.delete(firstKey);
+	if (!readFailed) {
+		parsedCache.set(tPath, { mtimeMs, size, offset: nextOffset, state, data });
+		if (parsedCache.size > 20) {
+			const firstKey = parsedCache.keys().next().value;
+			parsedCache.delete(firstKey);
+		}
 	}
 	return data;
 }

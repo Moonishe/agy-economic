@@ -524,6 +524,23 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			/aborted/i,
 		);
 		assert.ok(Date.now() - abortStart < 3000, "abort settled too slowly");
+
+		// Short explicit timeoutMs (<=7000ms) is not crushed to 1000ms by margin, and orphan grandchild pipe-holder settles promptly
+		const resShort = await runner.execute({
+			code: `return await runQuiet(${process.platform === "win32" ? `'$null = 1; Start-Sleep -Milliseconds 1500; Write-Host "short-ok"'` : `'sleep 1.5; echo "short-ok"'`});`,
+			timeoutMs: 5000,
+		});
+		assert.equal(resShort.isError, false, resShort.text);
+		assert.ok(resShort.text.includes("short-ok"), resShort.text);
+
+		const resOrphan = await execRunQuiet(workDir, {
+			command: "sleep 8 & echo orphan-ok; wait",
+			timeoutMs: 900,
+		});
+		assert.equal(resOrphan.ok, false);
+		assert.equal(resOrphan.timedOut, true);
+		assert.ok(resOrphan.wallMs < 5000, `orphan pipe-holder took too long: ${resOrphan.wallMs}ms`);
+		if (resOrphan.fullOutputPath) await fsp.rm(resOrphan.fullOutputPath, { force: true });
 	});
 } finally {
 	await bridge.disconnectAll();
