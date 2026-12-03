@@ -241,19 +241,30 @@ async function walkFiles(rootDir, { hidden = false, limit = 5000 } = {}) {
 
 function killChildTree(child) {
 	const pid = child?.pid;
-	if (!pid) return;
+	if (!pid) return Promise.resolve();
 	if (process.platform === "win32") {
-		try {
-			const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
-				stdio: "ignore",
-				windowsHide: true,
-			});
-			killer.on("error", () => {});
-			killer.unref();
-		} catch {
-			// Ignore cleanup failure
-		}
-		return;
+		return new Promise((resolve) => {
+			let done = false;
+			const finish = () => {
+				if (!done) {
+					done = true;
+					resolve();
+				}
+			};
+			const waitCap = setTimeout(finish, 2000);
+			waitCap.unref();
+			try {
+				const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+					stdio: "ignore",
+					windowsHide: true,
+				});
+				killer.on("error", finish);
+				killer.on("exit", finish);
+				killer.unref();
+			} catch {
+				finish();
+			}
+		});
 	}
 	try {
 		process.kill(-pid, "SIGKILL");
@@ -264,6 +275,7 @@ function killChildTree(child) {
 			// Ignore cleanup failure
 		}
 	}
+	return Promise.resolve();
 }
 
 function capBufferOutput(buf) {
@@ -294,7 +306,7 @@ async function persistOverflowLog(stdoutBuf, stderrBuf) {
 	return logPath;
 }
 
-function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal, stdin }) {
+function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal, stdin, partialOnTimeout = false }) {
 	const startedAt = Date.now();
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -318,25 +330,89 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 		const stderrChunks = [];
 		let settled = false;
 		let timedOut = false;
+		let aborted = false;
+		let graceTimer = null;
+
+		const cleanupTimers = () => {
+			clearTimeout(timer);
+			clearTimeout(graceTimer);
+			signal?.removeEventListener("abort", onAbort);
+		};
+
+		const settleOutput = async (code, isTimeout = false) => {
+			if (settled) return;
+			settled = true;
+			cleanupTimers();
+			if (aborted) {
+				reject(new Error("Command aborted"));
+				return;
+			}
+			const stdoutBuf = Buffer.concat(stdoutChunks);
+			const stderrBuf = Buffer.concat(stderrChunks);
+			if (isTimeout && !partialOnTimeout) {
+				reject(new Error(`Command timed out after ${timeoutMs}ms`));
+				return;
+			}
+			const out = capBufferOutput(stdoutBuf);
+			const err = capBufferOutput(stderrBuf);
+			const truncated = out.truncated || err.truncated;
+			const shouldPersist =
+				truncated ||
+				(partialOnTimeout && (isTimeout || (typeof code === "number" && code !== 0 && (stdoutBuf.length > 0 || stderrBuf.length > 0))));
+			let fullOutputPath;
+			if (shouldPersist) {
+				try {
+					fullOutputPath = await persistOverflowLog(stdoutBuf, stderrBuf);
+				} catch {
+					// Best-effort log save
+				}
+			}
+			resolve({
+				stdout: out.text,
+				stderr: err.text,
+				exitCode: isTimeout ? 124 : (typeof code === "number" ? code : 1),
+				wallMs: Date.now() - startedAt,
+				truncated,
+				...(isTimeout ? { timedOut: true } : {}),
+				...(fullOutputPath ? { fullOutputPath } : {}),
+			});
+		};
 
 		const finishError = (err) => {
 			if (settled) return;
 			settled = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
+			cleanupTimers();
 			reject(err);
 		};
 
 		const onAbort = () => {
-			killChildTree(child);
-			finishError(new Error("Command aborted"));
+			aborted = true;
+			void killChildTree(child).finally(() => {
+				try { child.stdout?.destroy(); } catch {}
+				try { child.stderr?.destroy(); } catch {}
+				finishError(new Error("Command aborted"));
+			});
 		};
 
 		const timer =
 			Number.isFinite(timeoutMs) && timeoutMs > 0
 				? setTimeout(() => {
 						timedOut = true;
-						killChildTree(child);
+						if (child.exitCode !== null) {
+							try { child.stdout?.destroy(); } catch {}
+							try { child.stderr?.destroy(); } catch {}
+							void settleOutput(child.exitCode, true);
+							return;
+						}
+						void killChildTree(child).finally(() => {
+							if (settled) return;
+							graceTimer = setTimeout(() => {
+								try { child.stdout?.destroy(); } catch {}
+								try { child.stderr?.destroy(); } catch {}
+								void settleOutput(124, true);
+							}, 2500);
+							graceTimer.unref();
+						});
 					}, timeoutMs)
 				: null;
 		if (timer) timer.unref();
@@ -349,37 +425,20 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			finishError(new Error(`Failed to execute ${executable}: ${err.message}`));
 		});
 
-		child.on("close", async (code) => {
-			if (settled) return;
-			settled = true;
-			clearTimeout(timer);
-			signal?.removeEventListener("abort", onAbort);
+		child.on("exit", (code) => {
+			if (timedOut && !settled) {
+				setTimeout(() => {
+					if (!settled) {
+						try { child.stdout?.destroy(); } catch {}
+						try { child.stderr?.destroy(); } catch {}
+						void settleOutput(code, true);
+					}
+				}, 500).unref();
+			}
+		});
 
-			const stdoutBuf = Buffer.concat(stdoutChunks);
-			const stderrBuf = Buffer.concat(stderrChunks);
-			if (timedOut) {
-				reject(new Error(`Command timed out after ${timeoutMs}ms`));
-				return;
-			}
-			const out = capBufferOutput(stdoutBuf);
-			const err = capBufferOutput(stderrBuf);
-			const truncated = out.truncated || err.truncated;
-			let fullOutputPath;
-			if (truncated) {
-				try {
-					fullOutputPath = await persistOverflowLog(stdoutBuf, stderrBuf);
-				} catch {
-					// Best-effort log save
-				}
-			}
-			resolve({
-				stdout: out.text,
-				stderr: err.text,
-				exitCode: typeof code === "number" ? code : 1,
-				wallMs: Date.now() - startedAt,
-				truncated,
-				...(fullOutputPath ? { fullOutputPath } : {}),
-			});
+		child.on("close", (code) => {
+			void settleOutput(code, timedOut);
 		});
 	});
 }
@@ -759,7 +818,13 @@ async function execBash(defaultCwd, input, signal) {
 
 	const bashExe = findGitBash();
 	if (bashExe) {
-		return runSpawnedProcess(bashExe, ["-lc", command], { cwd, env, timeoutMs, signal });
+		return runSpawnedProcess(bashExe, ["-lc", command], {
+			cwd,
+			env,
+			timeoutMs,
+			signal,
+			partialOnTimeout: Boolean(input.partialOnTimeout),
+		});
 	}
 	return execPwsh(defaultCwd, input, signal);
 }
@@ -778,7 +843,7 @@ async function execPwsh(defaultCwd, input, signal) {
 	return runSpawnedProcess(
 		findPwshBinary(),
 		["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped],
-		{ cwd, env, timeoutMs, signal },
+		{ cwd, env, timeoutMs, signal, partialOnTimeout: Boolean(input.partialOnTimeout) },
 	);
 }
 
@@ -1121,7 +1186,7 @@ async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100,
 	};
 }
 
-const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing|Blocking waiting for file lock)\b/;
+const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing)\b/;
 const PWSH_SYNTAX_RX = /(?:\$env:|\$LASTEXITCODE|\bSet-Location\b|\bGet-ChildItem\b|\bSelect-Object\b|\bSelect-String\b|\bRemove-Item\b|\bWrite-Host\b|\bJoin-Path\b|\bTest-Path\b|@\s*['"])/i;
 const DOC_OR_ATTR_LINE_RX = /^(?:#\[|\/\/\/|\/\/!|\/\*\*|\*\/|\*(?:\s|$)|@(?!import\b|media\b|keyframes\b|layer\b)[A-Za-z_])/;
 
@@ -1333,22 +1398,22 @@ async function execAstExtract(
 
 export async function execRunQuiet(
 	cwd,
-	{ command, cwd: subCwd, timeoutMs = 175_000, env, maxLines = 35, shell = "auto" } = {},
+	{ command, cwd: subCwd, timeoutMs = 165_000, env, maxLines = 35, shell = "auto" } = {},
 	signal,
 ) {
-	const effTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 175_000, 300_000));
+	const effTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 165_000, 170_000));
 	const shellMode = String(shell || "auto").toLowerCase();
 	const usePwsh =
 		shellMode === "pwsh" ||
 		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(String(command || "")));
 	const runner = usePwsh ? execPwsh : execBash;
-	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env }, signal);
+	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env, partialOnTimeout: true }, signal);
 	const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").replace(/\r\n/g, "\n");
 	const allLines = combined.split("\n").filter((l) => l.trim() !== "");
 	const clean = allLines.filter((l) => !NOISE_BUILD_LINE_RX.test(l));
 	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
 
-	if (res.exitCode === 0) {
+	if (res.exitCode === 0 && !res.timedOut) {
 		return {
 			ok: true,
 			exitCode: 0,
@@ -1362,7 +1427,7 @@ export async function execRunQuiet(
 	const picked = [];
 	const seen = new Set();
 	for (let i = 0; i < clean.length && picked.length < cap; i++) {
-		if (ERROR_LINE_RX.test(clean[i]) || /^\s*(?:error\[E\d+\]|warning\[|-->|FAIL\b|✗|×)/.test(clean[i])) {
+		if (ERROR_LINE_RX.test(clean[i]) || /^\s*(?:error\[E\d+\]|warning\[|-->|FAIL\b|✗|×|Blocking waiting for file lock)/.test(clean[i])) {
 			const start = Math.max(0, i - 1);
 			const end = Math.min(clean.length - 1, i + 3);
 			for (let j = start; j <= end && picked.length < cap; j++) {
@@ -1376,6 +1441,7 @@ export async function execRunQuiet(
 	const tail = clean.slice(-Math.min(15, cap)).map((l) => l.slice(0, 260));
 	return {
 		ok: false,
+		...(res.timedOut ? { timedOut: true } : {}),
 		exitCode: res.exitCode,
 		shellUsed: usePwsh ? "pwsh" : "bash",
 		wallMs: res.wallMs,
@@ -1383,11 +1449,26 @@ export async function execRunQuiet(
 		errors: picked.length > 0 ? picked : tail,
 		tail: picked.length > 0 ? tail.slice(-8) : [],
 		...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
+		...(res.timedOut
+			? { hint: `Timed out at ${Math.round(effTimeout / 1000)}s — rerun via run_command or narrow scope (e.g. cargo test -p <crate>)` }
+			: {}),
 	};
 }
 
-export function buildLocalTools(getCwd) {
+export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {}) {
 	const currentCwd = () => (typeof getCwd === "function" ? getCwd() : getCwd) || process.cwd();
+	const clampTimeout = (requested, fallback = 60_000) => {
+		const base = Math.max(1000, Math.min(Number(requested) || fallback, 170_000));
+		if (typeof getRemainingMs !== "function") return base;
+		const rem = getRemainingMs();
+		return Number.isFinite(rem) ? Math.max(1000, Math.min(base, rem - 6000)) : base;
+	};
+	const effSignal = (ctxSignal) => {
+		const ext = typeof getAbortSignal === "function" ? getAbortSignal() : undefined;
+		if (!ext) return ctxSignal;
+		if (!ctxSignal) return ext;
+		return AbortSignal.any([ctxSignal, ext]);
+	};
 
 	const toolSpecs = [
 		{
@@ -1589,7 +1670,8 @@ export function buildLocalTools(getCwd) {
 				},
 				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
 			},
-			run: (args, ctx) => execBash(currentCwd(), args, ctx.signal),
+			run: (args, ctx) =>
+				execBash(currentCwd(), { ...args, timeoutMs: clampTimeout(args?.timeoutMs) }, effSignal(ctx.signal)),
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
 		},
 		{
@@ -1619,7 +1701,8 @@ export function buildLocalTools(getCwd) {
 				},
 				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
 			},
-			run: (args, ctx) => execPwsh(currentCwd(), args, ctx.signal),
+			run: (args, ctx) =>
+				execPwsh(currentCwd(), { ...args, timeoutMs: clampTimeout(args?.timeoutMs) }, effSignal(ctx.signal)),
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
 		},
 		{
@@ -1755,13 +1838,18 @@ export function buildLocalTools(getCwd) {
 				properties: {
 					command: { type: "string" },
 					cwd: { type: "string" },
-					timeoutMs: { type: "integer", minimum: 1000, maximum: 300000 },
+					timeoutMs: { type: "integer", minimum: 1000, maximum: 170000 },
 					maxLines: { type: "integer", minimum: 5 },
 					shell: { type: "string", enum: ["auto", "pwsh", "bash"] },
 				},
 				required: ["command"],
 			},
-			run: (args, ctx) => execRunQuiet(currentCwd(), args, ctx.signal),
+			run: (args, ctx) =>
+				execRunQuiet(
+					currentCwd(),
+					{ ...args, timeoutMs: clampTimeout(args?.timeoutMs, 165_000) },
+					effSignal(ctx.signal),
+				),
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
 		},
 	];

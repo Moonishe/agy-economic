@@ -34,27 +34,63 @@ function listRecentConversations(limit = 15) {
 	return entries.slice(0, limit);
 }
 
+function createEmptyTranscriptState() {
+	return {
+		steps: [],
+		totalFresh: 0,
+		totalCached: 0,
+		totalOut: 0,
+		prevModel: "",
+		modelSwitches: 0,
+		prevStepTotal: 0,
+		prevCreatedMs: 0,
+		lastPlannerMs: 0,
+		lastCompaction: null,
+		lastTokPerSec: 0,
+		burn: { total: 0, modelSwitch: 0, gap5m: 0, compaction: 0, other: 0 },
+	};
+}
+
+function readLinesFromOffset(tPath, fromOffset, size) {
+	const toRead = Math.max(0, size - fromOffset);
+	if (toRead === 0) return { lines: [], nextOffset: fromOffset };
+	const fd = fs.openSync(tPath, "r");
+	try {
+		const buf = Buffer.allocUnsafe(toRead);
+		let bytesRead = 0;
+		while (bytesRead < toRead) {
+			const n = fs.readSync(fd, buf, bytesRead, toRead - bytesRead, fromOffset + bytesRead);
+			if (n <= 0) break;
+			bytesRead += n;
+		}
+		const slice = buf.subarray(0, bytesRead);
+		const lastNl = slice.lastIndexOf(0x0a);
+		if (lastNl < 0) return { lines: [], nextOffset: fromOffset };
+		const complete = slice.subarray(0, lastNl + 1).toString("utf8");
+		return {
+			lines: complete.split(/\r?\n/),
+			nextOffset: fromOffset + lastNl + 1,
+		};
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 function parseTranscript(tPath, mtimeMs, size) {
 	const cached = parsedCache.get(tPath);
 	if (cached && cached.mtimeMs === mtimeMs && cached.size === size) {
 		return cached.data;
 	}
 
-	const steps = [];
-	let totalFresh = 0;
-	let totalCached = 0;
-	let totalOut = 0;
-	let prevModel = "";
-	let modelSwitches = 0;
-	let prevStepTotal = 0;
-	let prevCreatedMs = 0;
-	let lastPlannerMs = 0;
-	let lastCompaction = null;
-	let lastTokPerSec = 0;
+	const canAppend = cached && size >= cached.offset;
+	const state = canAppend ? cached.state : createEmptyTranscriptState();
+	const startOffset = canAppend ? cached.offset : 0;
+	let nextOffset = startOffset;
 
 	try {
-		const raw = fs.readFileSync(tPath, "utf8");
-		for (const line of raw.split(/\r?\n/)) {
+		const { lines, nextOffset: newOff } = readLinesFromOffset(tPath, startOffset, size);
+		nextOffset = newOff;
+		for (const line of lines) {
 			if (!line || line[0] !== "{") continue;
 			try {
 				const obj = JSON.parse(line);
@@ -73,33 +109,53 @@ function parseTranscript(tPath, mtimeMs, size) {
 					const total = fresh + cachedTok;
 					const pct = total > 0 ? Math.round((cachedTok * 100) / total) : 0;
 
-					if (prevModel && model !== "unknown" && model !== prevModel) {
-						modelSwitches += 1;
+					let switchedModel = false;
+					if (state.prevModel && model !== "unknown" && model !== state.prevModel) {
+						state.modelSwitches += 1;
+						switchedModel = true;
 					}
-					if (model !== "unknown") prevModel = model;
+					if (model !== "unknown") state.prevModel = model;
 
-					if (prevStepTotal > 0 && prevStepTotal - total > 5000 && (prevStepTotal - total) / prevStepTotal >= 0.25) {
-						lastCompaction = {
-							before: prevStepTotal,
+					let compacted = false;
+					if (
+						state.prevStepTotal > 0 &&
+						state.prevStepTotal - total > 5000 &&
+						(state.prevStepTotal - total) / state.prevStepTotal >= 0.25
+					) {
+						compacted = true;
+						state.lastCompaction = {
+							before: state.prevStepTotal,
 							after: total,
-							dropPct: Math.round(((prevStepTotal - total) * 100) / prevStepTotal),
+							dropPct: Math.round(((state.prevStepTotal - total) * 100) / state.prevStepTotal),
 						};
 					}
-					prevStepTotal = total;
+					state.prevStepTotal = total;
 
-					if (out > 5 && createdMs > 0 && prevCreatedMs > 0) {
-						const durSec = (createdMs - prevCreatedMs) / 1000;
-						if (durSec >= 0.2 && durSec < 600) {
-							lastTokPerSec = Math.round(out / durSec);
+					const prevPlannerMs = state.lastPlannerMs;
+					if (total >= 50_000 && pct < 50) {
+						state.burn.total += fresh;
+						if (switchedModel) state.burn.modelSwitch += fresh;
+						else if (compacted) state.burn.compaction += fresh;
+						else if (prevPlannerMs > 0 && createdMs > 0 && createdMs - prevPlannerMs >= 300_000) {
+							state.burn.gap5m += fresh;
+						} else {
+							state.burn.other += fresh;
 						}
 					}
-					if (createdMs > 0) lastPlannerMs = createdMs;
 
-					totalFresh += fresh;
-					totalCached += cachedTok;
-					totalOut += out;
-					steps.push({
-						step: Number(obj.step_index) || steps.length + 1,
+					if (out > 5 && createdMs > 0 && state.prevCreatedMs > 0) {
+						const durSec = (createdMs - state.prevCreatedMs) / 1000;
+						if (durSec >= 0.2 && durSec < 600) {
+							state.lastTokPerSec = Math.round(out / durSec);
+						}
+					}
+					if (createdMs > 0) state.lastPlannerMs = createdMs;
+
+					state.totalFresh += fresh;
+					state.totalCached += cachedTok;
+					state.totalOut += out;
+					state.steps.push({
+						step: Number(obj.step_index) || state.steps.length + 1,
 						model,
 						fresh,
 						cached: cachedTok,
@@ -108,7 +164,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 						out,
 					});
 				}
-				if (createdMs > 0) prevCreatedMs = createdMs;
+				if (createdMs > 0) state.prevCreatedMs = createdMs;
 			} catch {
 				// Ignore malformed line
 			}
@@ -116,6 +172,8 @@ function parseTranscript(tPath, mtimeMs, size) {
 	} catch {
 		// Ignore read error
 	}
+
+	const { steps, totalFresh, totalCached, totalOut, modelSwitches, lastCompaction, lastTokPerSec, lastPlannerMs, burn } = state;
 
 	const latest = steps[steps.length - 1] || null;
 	const sumIn = totalFresh + totalCached;
@@ -165,6 +223,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 		lastStepAtMs: lastPlannerMs,
 		modelSwitches,
 		lastCompaction,
+		burn,
 		turnCount: steps.length,
 		model: latest?.model || "—",
 		health,
@@ -173,7 +232,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 		recentSteps: steps.slice(-20),
 	};
 
-	parsedCache.set(tPath, { mtimeMs, size, data });
+	parsedCache.set(tPath, { mtimeMs, size, offset: nextOffset, state, data });
 	if (parsedCache.size > 20) {
 		const firstKey = parsedCache.keys().next().value;
 		parsedCache.delete(firstKey);
@@ -371,9 +430,17 @@ const HTML = `<!doctype html>
       document.getElementById('freshTok').textContent = fmt(d.totalFresh);
       document.getElementById('cachedTok').textContent = 'кэш: ' + fmt(d.totalCached);
       document.getElementById('turnCount').textContent = d.turnCount + ' ходов' + (d.modelSwitches ? ' · смен: ' + d.modelSwitches : '');
-      document.getElementById('advice').textContent = d.lastCompaction
+      const burnParts = [];
+      if (d.burn && d.burn.total > 0) {
+        if (d.burn.modelSwitch > 0) burnParts.push('модель: ' + fmt(d.burn.modelSwitch));
+        if (d.burn.gap5m > 0) burnParts.push('TTL: ' + fmt(d.burn.gap5m));
+        if (d.burn.compaction > 0) burnParts.push('сжатие: ' + fmt(d.burn.compaction));
+        if (d.burn.other > 0) burnParts.push('прочее: ' + fmt(d.burn.other));
+      }
+      const burnSuffix = burnParts.length ? ' · потери кэша: ' + fmt(d.burn.total) + ' (' + burnParts.join(', ') + ')' : '';
+      document.getElementById('advice').textContent = (d.lastCompaction
         ? d.advice + ' (сжатие: ' + fmt(d.lastCompaction.before) + ' → ' + fmt(d.lastCompaction.after) + ', -' + d.lastCompaction.dropPct + '%)'
-        : d.advice;
+        : d.advice) + burnSuffix;
       document.getElementById('modelName').textContent = d.model;
       document.getElementById('outTok').textContent = 'вывод: ' + fmt(d.totalOut) + (d.tokPerSec > 0 ? ' · ' + d.tokPerSec + ' tok/s' : '');
       const ttlEl = document.getElementById('ttlText');

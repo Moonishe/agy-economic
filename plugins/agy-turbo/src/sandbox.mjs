@@ -10,7 +10,9 @@ import {
 import { buildLocalTools } from "./tools-local.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
-const MAX_TIMEOUT_MS = 300_000;
+const HEAVY_DEFAULT_TIMEOUT_MS = 170_000;
+const MAX_TIMEOUT_MS = 170_000;
+const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+run|pnpm|yarn|tsc|bun|pytest|go\s+test)\b/;
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
 const MAX_OUTPUT_CHARS_CAP = 24_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -76,7 +78,7 @@ export class CodeModeRunner {
 		this.store = {};
 	}
 
-	async execute({ code, cwd, timeoutMs, maxOutputChars } = {}) {
+	async execute({ code, cwd, timeoutMs, maxOutputChars, signal } = {}) {
 		const startedAt = Date.now();
 		let parsed;
 		try {
@@ -100,10 +102,12 @@ export class CodeModeRunner {
 			};
 		}
 
+		const fallbackTimeoutMs = HEAVY_CODE_RX.test(parsed.code) ? HEAVY_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
 		const effectiveTimeoutMs = Math.min(
 			MAX_TIMEOUT_MS,
-			Math.max(100, Number(parsed.options.timeoutMs ?? timeoutMs ?? DEFAULT_TIMEOUT_MS)),
+			Math.max(100, Number(parsed.options.timeoutMs ?? timeoutMs ?? fallbackTimeoutMs)),
 		);
+		const deadlineMs = Date.now() + effectiveTimeoutMs;
 
 		let charLimit = DEFAULT_MAX_OUTPUT_CHARS;
 		if (parsed.options.maxOutputTokens !== undefined) {
@@ -112,7 +116,10 @@ export class CodeModeRunner {
 			charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, Number(maxOutputChars)));
 		}
 
-		const { tools: localTools, globals: localGlobals } = buildLocalTools(() => activeCwd);
+		const { tools: localTools, globals: localGlobals } = buildLocalTools(() => activeCwd, {
+			getRemainingMs: () => Math.max(1000, deadlineMs - Date.now()),
+			getAbortSignal: () => signal,
+		});
 		const dynamicMcpTools = this.mcpBridge.getDynamicTools();
 
 		const gatewayGlobals = [
@@ -218,6 +225,7 @@ export class CodeModeRunner {
 			result = await sandbox.execute(wrappedCode, {
 				timeoutMs: effectiveTimeoutMs,
 				store: { ...this.store },
+				...(signal ? { signal } : {}),
 			});
 		} finally {
 			await sandbox.close();

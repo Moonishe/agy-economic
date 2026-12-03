@@ -8,7 +8,7 @@ import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
 import { McpBridge } from "../src/mcp-bridge.mjs";
 import { CodeModeRunner } from "../src/sandbox.mjs";
 import { ToolSearchEngine } from "../src/search.mjs";
-import { buildLocalTools } from "../src/tools-local.mjs";
+import { buildLocalTools, execRunQuiet } from "../src/tools-local.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -497,6 +497,33 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			assert.equal(out.q.shellUsed, "pwsh");
 			assert.ok(out.q.summary.some((l) => l.includes("pwsh-ok")));
 		}
+
+		// runQuiet partialOnTimeout + fullOutputPath + visible cargo lock line
+		const slowCmd = process.platform === "win32"
+			? `'Write-Host "Blocking waiting for file lock on target"; Start-Sleep -Seconds 4'`
+			: `'echo "Blocking waiting for file lock on target"; sleep 4'`;
+		const resTimeout = await runner.execute({
+			code: `return await runQuiet(${slowCmd}, { timeoutMs: 1200 });`,
+		});
+		assert.equal(resTimeout.isError, false, resTimeout.text);
+		const outT = JSON.parse(resTimeout.text.slice(resTimeout.text.indexOf("{")));
+		assert.equal(outT.ok, false);
+		assert.equal(outT.timedOut, true);
+		assert.ok(outT.hint && outT.hint.includes("run_command"));
+		assert.ok(outT.errors.some((l) => l.includes("Blocking waiting for file lock")));
+		assert.ok(outT.fullOutputPath && (await fsp.stat(outT.fullOutputPath)).isFile());
+		await fsp.rm(outT.fullOutputPath, { force: true });
+
+		// External AbortController cancels execRunQuiet promptly
+		const ac = new AbortController();
+		const abortTimer = setTimeout(() => ac.abort(), 350);
+		abortTimer.unref();
+		const abortStart = Date.now();
+		await assert.rejects(
+			() => execRunQuiet(workDir, { command: "sleep 5", timeoutMs: 10_000 }, ac.signal),
+			/aborted/i,
+		);
+		assert.ok(Date.now() - abortStart < 3000, "abort settled too slowly");
 	});
 } finally {
 	await bridge.disconnectAll();

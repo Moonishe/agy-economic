@@ -35,7 +35,7 @@ const SEARCH_DESCRIPTION = [
 ].join(" ");
 
 const RUN_QUIET_DESCRIPTION =
-	"Run a 10-175s build/test command (incremental cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops. Host MCP hard-times out at 180s: for >175s commands (cold cargo test, full Tauri release build), use run_command instead.";
+	"Run a 10-165s build/test command (incremental cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops. Host MCP hard-times out at 180s: for >170s commands (cargo test --workspace, cargo build --release after clean/Cargo.lock change, tauri build, or reruns whose last wallMs > 120s), use run_command instead.";
 
 let currentRoots = [];
 let defaultCwd = process.cwd();
@@ -114,8 +114,8 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 					timeoutMs: {
 						type: "integer",
 						minimum: 100,
-						maximum: 175000,
-						description: "Execution deadline in ms (default 60000, max 175000 due to 180s host MCP cap).",
+						maximum: 170000,
+						description: "Execution deadline in ms (default 60000, auto-170000 for runQuiet/cargo/tauri/vitest, max 170000 due to 180s host MCP cap).",
 					},
 					maxOutputChars: {
 						type: "integer",
@@ -163,7 +163,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 				properties: {
 					command: { type: "string", description: "Shell command (PowerShell or Bash auto-detected)." },
 					cwd: { type: "string", description: "Working directory override." },
-					timeoutMs: { type: "integer", minimum: 1000, maximum: 175000, description: "Timeout in ms (default/max 175000 due to 180s host MCP cap)." },
+					timeoutMs: { type: "integer", minimum: 1000, maximum: 170000, description: "Timeout in ms (default 165000, max 170000 due to 180s host MCP cap)." },
 					shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
 					maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
 				},
@@ -173,7 +173,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 	],
 }));
 
-server.setRequestHandler(CallToolRequestSchema, async (request) => {
+server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 	const { name, arguments: args = {} } = request.params;
 
 	if (name === "search_tools") {
@@ -208,6 +208,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 			cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
 			timeoutMs: args.timeoutMs,
 			maxOutputChars: args.maxOutputChars,
+			signal: extra?.signal,
 		});
 		const content = [{ type: "text", text: runRes.text }];
 		for (const img of runRes.images) {
@@ -236,7 +237,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 				timeoutMs: args.timeoutMs,
 				shell: args.shell,
 				maxLines: args.maxLines,
-			});
+			}, extra?.signal);
 			return {
 				content: [{ type: "text", text: JSON.stringify(res, null, 2) }],
 				...(res.ok ? {} : { isError: true }),
