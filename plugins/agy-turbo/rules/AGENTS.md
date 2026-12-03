@@ -13,6 +13,7 @@
 
 - **Code Mode Globals** (async — always `await`, raw JS, no fences): `` $`cmd` ``, `$.pwsh`, `read`, `readJson`, `write`, `edit`, `ls`, `glob`, `grep`, `astOutline`, `astSearch`, `astRewrite`, `astScan`, `astExtract`, `runQuiet`, `distill`, `bash`/`sh`, `pwsh`, `python`/`py`, `store`/`load`, `searchTools`, `describeTool`, `mcp.{listServers,connect,call,disconnect,listResources,readResource}`.
 - Keep rarely used MCP servers lazy in `~/.gemini/config/codemode-mcp.json` or `plugins/agy-turbo/codemode-mcp.json` (0 prefix tokens).
+- **External models (`external-models`)**: `mcp.call("external-models", "start_external_task" / "get_external_task", ...)` runs heavy `subq-savant-1.4` jobs async inside `repl_execute` without hitting the `180s` `ask_external_model` timeout.
 
 ## 2. Context Hygiene & KV-Cache Retention
 

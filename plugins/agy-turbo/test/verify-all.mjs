@@ -541,6 +541,19 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(resOrphan.timedOut, true);
 		assert.ok(resOrphan.wallMs < 5000, `orphan pipe-holder took too long: ${resOrphan.wallMs}ms`);
 		if (resOrphan.fullOutputPath) await fsp.rm(resOrphan.fullOutputPath, { force: true });
+
+		// external-models-guard: protects max_tokens >= 16384 & reasoning_effort on heavy subq-savant-1.4 calls
+		const runExtGuard = (stdinText) =>
+			spawnSync(process.execPath, [path.join(pluginRoot, "hooks", "external-models-guard.mjs")], {
+				input: stdinText,
+				encoding: "utf8",
+			});
+		const eg1 = JSON.parse(runExtGuard(JSON.stringify({ toolCall: { args: { model: "subq-savant-1.4", max_tokens: 4000, file_paths: ["a", "b"], prompt: "hi" } } })).stdout);
+		assert.deepEqual(eg1, { decision: "allow", overwrite: { max_tokens: 16384, reasoning_effort: "medium" } });
+		const eg2 = JSON.parse(runExtGuard(JSON.stringify({ toolCall: { args: { model: "gpt-6.2-astra-free", max_tokens: 4000, file_paths: ["a", "b"], prompt: "hi" } } })).stdout);
+		assert.deepEqual(eg2, { decision: "allow" });
+		const eg3 = JSON.parse(runExtGuard("{bad-json").stdout);
+		assert.deepEqual(eg3, { decision: "allow" });
 	});
 } finally {
 	await bridge.disconnectAll();
