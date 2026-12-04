@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -36,43 +36,104 @@ function toPosixRel(baseDir, fullPath) {
 	return path.relative(baseDir, fullPath).split(path.sep).join("/");
 }
 
-let cachedRgPath;
-function findRgBinary() {
-	if (cachedRgPath !== undefined) return cachedRgPath;
-	const home = os.homedir();
-	const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
-	const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+function isRegularFile(candidate) {
+	try {
+		return fs.statSync(candidate).isFile();
+	} catch {
+		return false;
+	}
+}
 
-	for (const dir of pathDirs) {
-		const candidate = path.join(dir, exeName);
-		if (fs.existsSync(candidate)) {
-			cachedRgPath = candidate;
-			return cachedRgPath;
+function verifyExecutable(candidate, versionArgs = ["--version"]) {
+	if (!candidate || !isRegularFile(candidate)) return false;
+	if (process.platform !== "win32") {
+		try {
+			fs.accessSync(candidate, fs.constants.X_OK);
+		} catch {
+			return false;
 		}
 	}
+	try {
+		const probe = spawnSync(candidate, versionArgs, {
+			windowsHide: true,
+			timeout: 2500,
+			stdio: "ignore",
+		});
+		return !probe.error && probe.status === 0;
+	} catch {
+		return false;
+	}
+}
+
+function normalizeCandidateKey(p) {
+	const resolved = path.resolve(p);
+	return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+let cachedRgPath;
+export function resetBinaryCaches() {
+	cachedRgPath = undefined;
+	cachedAstGrepPath = undefined;
+	cachedBashPath = undefined;
+	cachedPwshPath = undefined;
+	cachedPythonPath = undefined;
+}
+
+export function findRgBinary(options = {}) {
+	const useDefaultCache =
+		!options.bypassCache &&
+		options.pathDirs === undefined &&
+		options.extraCandidates === undefined &&
+		options.skipPaths === undefined &&
+		options.verify === undefined;
+	if (useDefaultCache && cachedRgPath !== undefined) return cachedRgPath;
+
+	const home = os.homedir();
+	const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+	const pathDirs =
+		options.pathDirs !== undefined
+			? options.pathDirs
+			: (process.env.PATH || "").split(path.delimiter).filter(Boolean);
 
 	const extraCandidates =
-		process.platform === "win32"
-			? [
-					path.join(home, "AppData", "Local", "Programs", "Antigravity", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
-					path.join(home, "AppData", "Local", "Programs", "ZCode", "resources", "tools", "ripgrep", "rg.exe"),
-					path.join(home, "AppData", "Local", "Programs", "Microsoft VS Code", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
-					path.join(home, "AppData", "Local", "Microsoft", "WinGet", "Links", "rg.exe"),
-					path.join(home, "scoop", "shims", "rg.exe"),
-					path.join(home, ".cargo", "bin", "rg.exe"),
-					"C:\\ProgramData\\chocolatey\\bin\\rg.exe",
-				]
-			: ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg", path.join(home, ".cargo", "bin", "rg")];
+		options.extraCandidates !== undefined
+			? options.extraCandidates
+			: process.platform === "win32"
+				? [
+						path.join(home, "AppData", "Local", "Programs", "Antigravity", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+						path.join(home, "AppData", "Local", "Programs", "ZCode", "resources", "tools", "ripgrep", "rg.exe"),
+						path.join(home, "AppData", "Local", "Programs", "Microsoft VS Code", "resources", "app", "node_modules", "@vscode", "ripgrep", "bin", "rg.exe"),
+						path.join(home, "AppData", "Local", "Microsoft", "WinGet", "Links", "rg.exe"),
+						path.join(home, "scoop", "shims", "rg.exe"),
+						path.join(home, ".cargo", "bin", "rg.exe"),
+						"C:\\ProgramData\\chocolatey\\bin\\rg.exe",
+					]
+				: ["/opt/homebrew/bin/rg", "/usr/local/bin/rg", "/usr/bin/rg", path.join(home, ".cargo", "bin", "rg")];
 
-	for (const candidate of extraCandidates) {
-		if (fs.existsSync(candidate)) {
-			cachedRgPath = candidate;
-			return cachedRgPath;
+	const skipKeys = new Set();
+	if (options.skipPaths) {
+		for (const p of options.skipPaths) {
+			if (p) skipKeys.add(normalizeCandidateKey(p));
 		}
 	}
 
-	cachedRgPath = null;
-	return cachedRgPath;
+	const check = typeof options.verify === "function" ? options.verify : (p) => verifyExecutable(p, ["--version"]);
+	const seen = new Set();
+	const allCandidates = [...pathDirs.map((dir) => path.join(dir, exeName)), ...extraCandidates];
+
+	for (const candidate of allCandidates) {
+		if (!candidate) continue;
+		const key = normalizeCandidateKey(candidate);
+		if (seen.has(key) || skipKeys.has(key)) continue;
+		seen.add(key);
+		if (check(candidate)) {
+			if (useDefaultCache) cachedRgPath = candidate;
+			return candidate;
+		}
+	}
+
+	if (useDefaultCache) cachedRgPath = null;
+	return null;
 }
 
 const UTF8_CHILD_ENV = {
@@ -428,7 +489,17 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 		child.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
 
 		child.on("error", (err) => {
-			finishError(new Error(`Failed to execute ${executable}: ${err.message}`));
+			if (err?.code === "ENOENT" && cwd && !fs.existsSync(cwd)) {
+				const cwdErr = new Error(`Working directory does not exist: ${cwd}`);
+				cwdErr.code = "ENOENT";
+				cwdErr.missingCwd = true;
+				finishError(cwdErr);
+				return;
+			}
+			const execErr = new Error(`Failed to execute ${executable}: ${err.message}`);
+			if (err?.code) execErr.code = err.code;
+			execErr.spawnError = true;
+			finishError(execErr);
 		});
 
 		child.on("exit", (code) => {
@@ -549,9 +620,22 @@ async function execEdit(cwd, input) {
 	}
 
 	const updated = replaceAll ? original.split(oldText).join(newText) : original.replace(oldText, newText);
-	const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}`;
+	const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 	await fsp.writeFile(tmpPath, updated, "utf8");
-	await fsp.rename(tmpPath, fullPath);
+	try {
+		await fsp.rename(tmpPath, fullPath);
+	} catch (err) {
+		if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EXDEV") {
+			try {
+				await fsp.writeFile(fullPath, updated, "utf8");
+			} finally {
+				await fsp.unlink(tmpPath).catch(() => {});
+			}
+		} else {
+			await fsp.unlink(tmpPath).catch(() => {});
+			throw err;
+		}
+	}
 
 	return {
 		path: fullPath,
@@ -587,25 +671,67 @@ async function execLs(cwd, input) {
 	return entries;
 }
 
-async function execGlob(defaultCwd, input, signal) {
+const SPAWN_FALLBACK_CODES = new Set(["ENOENT", "EACCES", "EPERM", "UNKNOWN"]);
+
+async function runRgWithFallback(args, opts) {
+	const rg = findRgBinary();
+	if (!rg) return null;
+	try {
+		return await runSpawnedProcess(rg, args, opts);
+	} catch (err) {
+		if (!err?.spawnError || err.missingCwd || !SPAWN_FALLBACK_CODES.has(err.code)) {
+			throw err;
+		}
+		cachedRgPath = undefined;
+		const fallbackRg = findRgBinary({ bypassCache: true, skipPaths: new Set([rg]) });
+		if (!fallbackRg) {
+			cachedRgPath = null;
+			return null;
+		}
+		cachedRgPath = fallbackRg;
+		try {
+			return await runSpawnedProcess(fallbackRg, args, opts);
+		} catch (retryErr) {
+			if (retryErr?.spawnError && !retryErr.missingCwd && SPAWN_FALLBACK_CODES.has(retryErr.code)) {
+				cachedRgPath = null;
+				return null;
+			}
+			throw retryErr;
+		}
+	}
+}
+
+export async function execGlob(defaultCwd, input, signal) {
 	const pattern = input?.pattern;
 	if (typeof pattern !== "string" || pattern.trim() === "") {
 		throw new Error("glob requires a non-empty pattern string");
 	}
 	const baseDir = input.cwd ? resolvePath(defaultCwd, input.cwd) : defaultCwd;
+	let baseStat;
+	try {
+		baseStat = fs.statSync(baseDir);
+	} catch (err) {
+		if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+			throw new Error(`glob directory does not exist: ${baseDir}`);
+		}
+		throw err;
+	}
+	if (!baseStat.isDirectory()) {
+		throw new Error(`glob cwd is not a directory: ${baseDir}`);
+	}
+
 	const limit = Math.max(1, Number(input.limit) || DEFAULT_GLOB_LIMIT);
 	const hidden = Boolean(input.hidden);
 
-	const rg = findRgBinary();
-	if (rg) {
-		const args = ["--files", "--path-separator=/", "--glob", pattern];
-		if (hidden) args.push("--hidden");
-		const res = await runSpawnedProcess(rg, args, {
-			cwd: baseDir,
-			env: process.env,
-			timeoutMs: 30_000,
-			signal,
-		});
+	const rgArgs = ["--files", "--path-separator=/", "--glob", pattern];
+	if (hidden) rgArgs.push("--hidden");
+	const res = await runRgWithFallback(rgArgs, {
+		cwd: baseDir,
+		env: process.env,
+		timeoutMs: 30_000,
+		signal,
+	});
+	if (res) {
 		if (res.exitCode !== 0 && res.exitCode !== 1) {
 			throw new Error(res.stderr.trim() || `rg --files failed with exit ${res.exitCode}`);
 		}
@@ -627,21 +753,25 @@ async function execGlob(defaultCwd, input, signal) {
 		.slice(0, limit);
 }
 
-async function execGrep(defaultCwd, input, signal) {
+export async function execGrep(defaultCwd, input, signal) {
 	const pattern = input?.pattern;
 	if (typeof pattern !== "string" || pattern.length === 0) {
 		throw new Error("grep requires a non-empty pattern string");
 	}
 	const rawTarget = input.path ? resolvePath(defaultCwd, input.path) : defaultCwd;
-	let isTargetFile = false;
+	let targetStat;
 	try {
-		isTargetFile = fs.statSync(rawTarget).isFile();
-	} catch {
-		isTargetFile = false;
+		targetStat = fs.statSync(rawTarget);
+	} catch (err) {
+		if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+			throw new Error(`grep path does not exist: ${rawTarget}`);
+		}
+		throw err;
 	}
+	const isTargetFile = targetStat.isFile();
 	const targetDir = isTargetFile ? path.dirname(rawTarget) : rawTarget;
 	const rgTarget = isTargetFile ? path.basename(rawTarget) : ".";
-	const limit = Math.max(1, Number(input.limit) || DEFAULT_GREP_LIMIT);
+	const limit = Math.max(1, Number(input.limit ?? input.maxResults) || DEFAULT_GREP_LIMIT);
 	const filesOnly = Boolean(input.filesOnly);
 	const ignoreCase = Boolean(input.ignoreCase);
 	const fixedStrings = Boolean(input.fixedStrings);
@@ -655,23 +785,22 @@ async function execGrep(defaultCwd, input, signal) {
 		return relToDefault.startsWith("..") ? abs.split(path.sep).join("/") : relToDefault;
 	};
 
-	const rg = findRgBinary();
-	if (rg) {
-		const args = filesOnly
-			? ["--files-with-matches", "--path-separator=/", "--color=never"]
-			: ["--json", "--path-separator=/", "--color=never"];
-		if (!filesOnly && contextLines > 0) args.push("-C", String(contextLines));
-		if (ignoreCase) args.push("-i");
-		if (fixedStrings) args.push("-F");
-		if (globPattern) args.push("--glob", globPattern);
-		args.push("--", pattern, rgTarget);
+	const rgArgs = filesOnly
+		? ["--files-with-matches", "--path-separator=/", "--color=never"]
+		: ["--json", "--path-separator=/", "--color=never"];
+	if (!filesOnly && contextLines > 0) rgArgs.push("-C", String(contextLines));
+	if (ignoreCase) rgArgs.push("-i");
+	if (fixedStrings) rgArgs.push("-F");
+	if (globPattern) rgArgs.push("--glob", globPattern);
+	rgArgs.push("--", pattern, rgTarget);
 
-		const res = await runSpawnedProcess(rg, args, {
-			cwd: targetDir,
-			env: process.env,
-			timeoutMs: 30_000,
-			signal,
-		});
+	const res = await runRgWithFallback(rgArgs, {
+		cwd: targetDir,
+		env: process.env,
+		timeoutMs: 30_000,
+		signal,
+	});
+	if (res) {
 		if (res.exitCode !== 0 && res.exitCode !== 1) {
 			throw new Error(res.stderr.trim() || `rg failed with exit ${res.exitCode}`);
 		}
@@ -784,7 +913,18 @@ async function execGrep(defaultCwd, input, signal) {
 			totalMatches += 1;
 			filesSet.add(displayPath);
 			if (matches.length < limit) {
-				matches.push({ file: displayPath, line: i + 1, text });
+				const entry = { file: displayPath, line: i + 1, text };
+				if (contextLines > 0) {
+					entry.before = [];
+					for (let b = Math.max(0, i - contextLines); b < i; b++) {
+						entry.before.push(`${b + 1}: ${lines[b]}`);
+					}
+					entry.after = [];
+					for (let a = i + 1; a <= Math.min(lines.length - 1, i + contextLines); a++) {
+						entry.after.push(`${a + 1}: ${lines[a]}`);
+					}
+				}
+				matches.push(entry);
 			}
 		}
 	}
@@ -1003,24 +1143,18 @@ function execDistill(inputObj) {
 }
 
 let cachedAstGrepPath;
-function findAstGrepBinary() {
-	if (cachedAstGrepPath !== undefined) return cachedAstGrepPath;
+function findAstGrepBinary({ bypassCache = false, skipPaths } = {}) {
+	const useDefaultCache = !bypassCache && !skipPaths;
+	if (useDefaultCache && cachedAstGrepPath !== undefined) return cachedAstGrepPath;
 	const home = os.homedir();
 	const exeName = process.platform === "win32" ? "ast-grep.exe" : "ast-grep";
 	const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+	const candidates = [];
 
 	for (const dir of pathDirs) {
-		const direct = path.join(dir, exeName);
-		if (fs.existsSync(direct)) {
-			cachedAstGrepPath = direct;
-			return cachedAstGrepPath;
-		}
+		candidates.push(path.join(dir, exeName));
 		if (process.platform === "win32") {
-			const nested = path.join(dir, "node_modules", "@ast-grep", "cli", "ast-grep.exe");
-			if (fs.existsSync(nested)) {
-				cachedAstGrepPath = nested;
-				return cachedAstGrepPath;
-			}
+			candidates.push(path.join(dir, "node_modules", "@ast-grep", "cli", "ast-grep.exe"));
 		}
 	}
 
@@ -1033,21 +1167,51 @@ function findAstGrepBinary() {
 					path.join(home, "scoop", "shims", "ast-grep.exe"),
 				]
 			: ["/opt/homebrew/bin/ast-grep", "/usr/local/bin/ast-grep", "/usr/bin/ast-grep", path.join(home, ".cargo", "bin", "ast-grep")];
+	candidates.push(...extra);
 
-	for (const candidate of extra) {
-		if (fs.existsSync(candidate)) {
-			cachedAstGrepPath = candidate;
-			return cachedAstGrepPath;
+	const skipKeys = new Set();
+	if (skipPaths) {
+		for (const p of skipPaths) {
+			if (p) skipKeys.add(normalizeCandidateKey(p));
+		}
+	}
+	const seen = new Set();
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		const key = normalizeCandidateKey(candidate);
+		if (seen.has(key) || skipKeys.has(key)) continue;
+		seen.add(key);
+		if (verifyExecutable(candidate, ["--version"])) {
+			if (useDefaultCache) cachedAstGrepPath = candidate;
+			return candidate;
 		}
 	}
 
-	cachedAstGrepPath = null;
-	return cachedAstGrepPath;
+	if (useDefaultCache) cachedAstGrepPath = null;
+	return null;
+}
+
+async function runAstGrep(args, opts) {
+	const bin = findAstGrepBinary();
+	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
+	try {
+		return await runSpawnedProcess(bin, args, opts);
+	} catch (err) {
+		if (!err?.spawnError || err.missingCwd || !SPAWN_FALLBACK_CODES.has(err.code)) {
+			throw err;
+		}
+		cachedAstGrepPath = undefined;
+		const nextBin = findAstGrepBinary({ bypassCache: true, skipPaths: new Set([bin]) });
+		if (!nextBin) {
+			cachedAstGrepPath = null;
+			throw new Error("ast-grep CLI not found or not executable. Install with: npm i -g @ast-grep/cli");
+		}
+		cachedAstGrepPath = nextBin;
+		return runSpawnedProcess(nextBin, args, opts);
+	}
 }
 
 async function execAstOutline(cwd, { path: targetPath = ".", items, view, match, type, pubMembers, timeoutMs = 30_000 } = {}, signal) {
-	const bin = findAstGrepBinary();
-	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
 	const absTarget = resolvePath(cwd, targetPath);
 	const args = ["outline", absTarget];
 	if (items) args.push("--items", String(items));
@@ -1056,7 +1220,7 @@ async function execAstOutline(cwd, { path: targetPath = ".", items, view, match,
 	if (type) args.push("--type", String(type));
 	if (pubMembers) args.push("--pub-members");
 
-	const res = await runSpawnedProcess(bin, args, {
+	const res = await runAstGrep(args, {
 		cwd,
 		env: { ...process.env, ...UTF8_CHILD_ENV },
 		timeoutMs,
@@ -1072,14 +1236,12 @@ async function execAstSearch(cwd, { pattern, lang, path: targetPath = ".", limit
 	if (typeof pattern !== "string" || !pattern.trim()) {
 		throw new Error("astSearch requires a non-empty pattern");
 	}
-	const bin = findAstGrepBinary();
-	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
 	const absTarget = resolvePath(cwd, targetPath);
 	const args = ["run", "-p", pattern, "--json=compact"];
 	if (lang) args.push("-l", String(lang));
 	args.push(absTarget);
 
-	const res = await runSpawnedProcess(bin, args, {
+	const res = await runAstGrep(args, {
 		cwd,
 		env: { ...process.env, ...UTF8_CHILD_ENV },
 		timeoutMs,
@@ -1092,12 +1254,18 @@ async function execAstSearch(cwd, { pattern, lang, path: targetPath = ".", limit
 	if (!rawOut || rawOut === "[]") {
 		return { matches: [], files: [], totalMatches: 0, truncated: false };
 	}
-	const parsed = JSON.parse(rawOut);
+	let parsed;
+	try {
+		parsed = JSON.parse(rawOut);
+	} catch (err) {
+		throw new Error(`ast-grep run returned non-JSON output: ${rawOut.slice(0, 200)} (${err.message})`);
+	}
 	const maxItems = Math.max(1, Math.min(Number(limit) || 100, 500));
 	const filesSet = new Set();
 	const matches = [];
 	for (const item of parsed) {
-		const rel = toPosixRel(cwd, item.file || "");
+		const absItem = item.file ? path.resolve(cwd, item.file) : "";
+		const rel = absItem ? toPosixRel(cwd, absItem) : "";
 		filesSet.add(rel);
 		if (matches.length < maxItems) {
 			matches.push({
@@ -1123,15 +1291,13 @@ async function execAstRewrite(cwd, { pattern, rewrite, lang, path: targetPath = 
 	if (typeof rewrite !== "string") {
 		throw new Error("astRewrite requires a rewrite string");
 	}
-	const bin = findAstGrepBinary();
-	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
 	const absTarget = resolvePath(cwd, targetPath);
 	const args = ["run", "-p", pattern, "-r", rewrite];
 	if (lang) args.push("-l", String(lang));
 	if (apply) args.push("--update-all");
 	args.push(absTarget);
 
-	const res = await runSpawnedProcess(bin, args, {
+	const res = await runAstGrep(args, {
 		cwd,
 		env: { ...process.env, ...UTF8_CHILD_ENV },
 		timeoutMs,
@@ -1149,12 +1315,10 @@ async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100,
 	if (typeof ruleYaml !== "string" || !ruleYaml.trim()) {
 		throw new Error("astScan requires a non-empty YAML rule string (ruleYaml)");
 	}
-	const bin = findAstGrepBinary();
-	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
 	const absTarget = resolvePath(cwd, targetPath);
 	const args = ["scan", "--inline-rules", ruleYaml, "--json=compact", absTarget];
 
-	const res = await runSpawnedProcess(bin, args, {
+	const res = await runAstGrep(args, {
 		cwd,
 		env: { ...process.env, ...UTF8_CHILD_ENV },
 		timeoutMs,
@@ -1167,12 +1331,18 @@ async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100,
 	if (!rawOut || rawOut === "[]") {
 		return { matches: [], files: [], totalMatches: 0, truncated: false };
 	}
-	const parsed = JSON.parse(rawOut);
+	let parsed;
+	try {
+		parsed = JSON.parse(rawOut);
+	} catch (err) {
+		throw new Error(`ast-grep scan returned non-JSON output: ${rawOut.slice(0, 200)} (${err.message})`);
+	}
 	const maxItems = Math.max(1, Math.min(Number(limit) || 100, 500));
 	const filesSet = new Set();
 	const matches = [];
 	for (const item of parsed) {
-		const rel = toPosixRel(cwd, item.file || "");
+		const absItem = item.file ? path.resolve(cwd, item.file) : "";
+		const rel = absItem ? toPosixRel(cwd, absItem) : "";
 		filesSet.add(rel);
 		if (matches.length < maxItems) {
 			matches.push({
@@ -1243,7 +1413,7 @@ function parseOutlineJsonStream(stdout) {
 	return items;
 }
 
-async function outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signal) {
+async function outlineFileSymbols(absTarget, rawText, cwd, timeoutMs, signal) {
 	if (/\.svelte$/i.test(absTarget)) {
 		const scriptRx = /<script\b[^>]*>([\s\S]*?)<\/script>/gi;
 		const collected = [];
@@ -1253,8 +1423,7 @@ async function outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signa
 			const lineOffset = rawText.slice(0, bodyOffset).split("\n").length - 1;
 			const scriptBody = m[1];
 			if (!scriptBody.trim()) continue;
-			const res = await runSpawnedProcess(
-				bin,
+			const res = await runAstGrep(
 				["outline", "--lang", "ts", "--view", "expanded", "--json=stream", "--stdin"],
 				{
 					cwd,
@@ -1276,8 +1445,7 @@ async function outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signa
 		return collected;
 	}
 
-	const res = await runSpawnedProcess(
-		bin,
+	const res = await runAstGrep(
 		["outline", "--view", "expanded", "--json=stream", absTarget],
 		{
 			cwd,
@@ -1306,13 +1474,11 @@ async function execAstExtract(
 	if (reqNames.length === 0) {
 		throw new Error("astExtract requires at least one symbol name in `names`");
 	}
-	const bin = findAstGrepBinary();
-	if (!bin) throw new Error("ast-grep CLI not found. Install with: npm i -g @ast-grep/cli");
 
 	const absTarget = resolvePath(cwd, targetPath);
 	const rawText = (await fsp.readFile(absTarget, "utf8")).replace(/\r\n/g, "\n");
 	const lines = rawText.split("\n");
-	const items = await outlineFileSymbols(bin, absTarget, rawText, cwd, timeoutMs, signal);
+	const items = await outlineFileSymbols(absTarget, rawText, cwd, timeoutMs, signal);
 
 	const flat = [];
 	for (const item of items) {
@@ -1428,7 +1594,8 @@ export async function execRunQuiet(
 	const shellMode = String(shell || "auto").toLowerCase();
 	const usePwsh =
 		shellMode === "pwsh" ||
-		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(String(command || "")));
+		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(String(command || ""))) ||
+		!findGitBash();
 	const runner = usePwsh ? execPwsh : execBash;
 	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env, partialOnTimeout: true }, signal);
 	const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").replace(/\r\n/g, "\n");

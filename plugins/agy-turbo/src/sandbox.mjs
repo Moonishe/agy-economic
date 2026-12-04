@@ -12,7 +12,7 @@ import { buildLocalTools } from "./tools-local.mjs";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const HEAVY_DEFAULT_TIMEOUT_MS = 170_000;
 const MAX_TIMEOUT_MS = 170_000;
-const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test|external-models|ask_external_model|start_external_task|manage_external_session)\b/;
+const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test|external-models|ask_external_model|start_external_task|get_external_task|wait_external_tasks|manage_external_session)\b/;
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
 const MAX_OUTPUT_CHARS_CAP = 24_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
@@ -93,9 +93,15 @@ export class CodeModeRunner {
 		}
 
 		const activeCwd = cwd ? path.resolve(this.getDefaultCwd(), cwd) : this.getDefaultCwd();
-		if (!fs.existsSync(activeCwd)) {
+		let cwdIsDir = false;
+		try {
+			cwdIsDir = fs.statSync(activeCwd).isDirectory();
+		} catch {
+			cwdIsDir = false;
+		}
+		if (!cwdIsDir) {
 			return {
-				text: `Script failed (0ms, 0 calls)\nScript error: Error: Working directory does not exist: ${activeCwd}`,
+				text: `Script failed (0ms, 0 calls)\nScript error: Error: Working directory does not exist or is not a directory: ${activeCwd}`,
 				images: [],
 				isError: true,
 				rawResult: null,

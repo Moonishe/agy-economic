@@ -8,7 +8,7 @@ import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
 import { McpBridge } from "../src/mcp-bridge.mjs";
 import { CodeModeRunner } from "../src/sandbox.mjs";
 import { ToolSearchEngine } from "../src/search.mjs";
-import { buildLocalTools, execRunQuiet } from "../src/tools-local.mjs";
+import { buildLocalTools, execGlob, execGrep, execRunQuiet, findRgBinary, resetBinaryCaches } from "../src/tools-local.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -43,6 +43,11 @@ function runContextGuard(stdinText, extraEnv = {}) {
 		"CONTEXT_GUARD_MIN_STEPS",
 		"CONTEXT_GUARD_WARN_1",
 		"CONTEXT_GUARD_WARN_2",
+		"CONTEXT_GUARD_COLLAPSE_MIN_CTX",
+		"CONTEXT_GUARD_COLLAPSE_MAX_PCT",
+		"CONTEXT_GUARD_KV_REMINDER_CTX",
+		"CONTEXT_GUARD_DROP_MIN_PREV_CACHE",
+		"CONTEXT_GUARD_DROP_RATIO",
 		"CONTEXT_GUARD_STATE_FILE",
 	]) {
 		delete env[k];
@@ -345,10 +350,10 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const env = { CONTEXT_GUARD_STATE_FILE: stateFile };
 		const convId = "conv-ctx-test";
 
-		// <160K -> {}
+		// <80K -> {}
 		await fsp.writeFile(
 			transcriptPath,
-			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 90000 })}\n`,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 45000 })}\n`,
 			"utf8",
 		);
 		const rLow = runContextGuard(
@@ -357,6 +362,34 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		);
 		assert.equal(rLow.status, 0);
 		assert.deepEqual(JSON.parse(rLow.stdout), {});
+
+		// >=80K -> fires one-time soft KV-cache reminder (Plan Mode / model switch / >=150K image delegation)
+		await fsp.appendFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 90000 })}\n`,
+			"utf8",
+		);
+		const rKvRem = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 20 }),
+			env,
+		);
+		assert.equal(rKvRem.status, 0);
+		const outKvRem = JSON.parse(rKvRem.stdout);
+		assert.match(outKvRem.injectSteps[0].systemMessage.systemMessage, /Plan Mode/);
+		assert.match(outKvRem.injectSteps[0].systemMessage.systemMessage, /150K/);
+		assert.match(outKvRem.injectSteps[0].systemMessage.metadata.user_markdown, /95K/);
+
+		// Next turn at 105K -> soft reminder deduplicated -> {}
+		await fsp.appendFile(
+			transcriptPath,
+			`${JSON.stringify({ type: "PLANNER_RESPONSE", input_tokens: 5000, cache_read_tokens: 100000 })}\n`,
+			"utf8",
+		);
+		const rKvRemDup = runContextGuard(
+			JSON.stringify({ conversationId: convId, transcriptPath, initialNumSteps: 21 }),
+			env,
+		);
+		assert.deepEqual(JSON.parse(rKvRemDup.stdout), {});
 
 		// 170K -> fires level 1 with systemMessage: "" + metadata.user_markdown
 		await fsp.appendFile(
@@ -800,6 +833,203 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(resCargoHint.timedOut, true);
 		assert.match(resCargoHint.hint || "", /full\/unfiltered cargo test.*cargo test -p <crate>.*run_command/i);
 		if (resCargoHint.fullOutputPath) await fsp.rm(resCargoHint.fullOutputPath, { force: true });
+	});
+
+	await test("10. findRgBinary() broken-candidate fallback, missing-path grep/glob errors (no false rg.exe ENOENT), JS fallback, and McpBridge alias-cache dedup", async () => {
+		const exeName = process.platform === "win32" ? "rg.exe" : "rg";
+		const badFileDir = path.join(tmpRoot, "fake-rg-file");
+		const badSubdirDir = path.join(tmpRoot, "fake-rg-dir");
+		await fsp.mkdir(badFileDir, { recursive: true });
+		await fsp.mkdir(path.join(badSubdirDir, exeName), { recursive: true });
+		// Non-executable / invalid stub file named rg.exe
+		await fsp.writeFile(path.join(badFileDir, exeName), "not a valid binary", "utf8");
+
+		// Broken candidates only -> must return null instead of caching a broken path
+		const noneFound = findRgBinary({
+			pathDirs: [badFileDir, badSubdirDir],
+			extraCandidates: [path.join(tmpRoot, "missing", exeName)],
+		});
+		assert.equal(noneFound, null, "Broken rg candidates must be skipped");
+
+		// Broken candidates before a real candidate -> skips broken and resolves the working binary
+		const realRg = findRgBinary({ bypassCache: true });
+		if (realRg) {
+			const fallbackFound = findRgBinary({
+				pathDirs: [badFileDir, badSubdirDir],
+				extraCandidates: [path.join(tmpRoot, "missing", exeName), realRg],
+			});
+			assert.equal(fallbackFound, realRg, "findRgBinary should fall through broken candidates to working rg");
+		}
+		resetBinaryCaches();
+
+		// Repro of 0c62d8f5 step 238: grep/glob on non-existent path must report missing path, NOT spawn rg.exe ENOENT
+		await assert.rejects(
+			() => execGrep(workDir, { pattern: "foo", path: "src/lib/theLooker.ts" }),
+			(err) => {
+				assert.match(err.message, /grep path does not exist/i);
+				assert.doesNotMatch(err.message, /rg\.exe|spawn/i);
+				return true;
+			},
+		);
+		await assert.rejects(
+			() => execGlob(workDir, { pattern: "**/*.ts", cwd: "does-not-exist-dir" }),
+			(err) => {
+				assert.match(err.message, /glob directory does not exist/i);
+				assert.doesNotMatch(err.message, /rg\.exe|spawn/i);
+				return true;
+			},
+		);
+
+		// Subprocess test with ONLY a broken rg in PATH and isolated HOME/USERPROFILE -> execGrep & execGlob seamlessly fall back to JS walkFiles (with contextLines + maxResults)
+		const jsFallbackScript = `
+			import assert from "node:assert/strict";
+			import { execGrep, execGlob, findRgBinary } from ${JSON.stringify(pathToFileURL(path.join(pluginRoot, "src", "tools-local.mjs")).href)};
+			assert.equal(findRgBinary(), null, "Expected null rg in isolated broken-PATH env");
+			const files = await execGlob(${JSON.stringify(workDir)}, { pattern: "**/*.rs" });
+			assert.ok(files.includes("sample.rs"), "JS glob fallback should find sample.rs");
+			const g = await execGrep(${JSON.stringify(workDir)}, { pattern: "greet", path: "sample.rs", contextLines: 1, maxResults: 5 });
+			assert.equal(g.totalMatches, 1);
+			assert.ok(g.matches[0].before.some((l) => l.includes("#[tauri::command]")), "JS grep fallback should include before context");
+			assert.ok(g.matches[0].after.some((l) => l.includes("format!")), "JS grep fallback should include after context");
+			console.log("JS_FALLBACK_OK");
+		`;
+		const isoEnv = {
+			...process.env,
+			PATH: `${badFileDir}${path.delimiter}${badSubdirDir}`,
+			USERPROFILE: tmpRoot,
+			HOME: tmpRoot,
+			LOCALAPPDATA: tmpRoot,
+		};
+		const subRes = spawnSync(process.execPath, ["--input-type=module", "-e", jsFallbackScript], {
+			env: isoEnv,
+			encoding: "utf8",
+			timeout: 10_000,
+		});
+		assert.equal(subRes.status, 0, `JS fallback subprocess failed: ${subRes.stderr || subRes.stdout}`);
+		assert.match(subRes.stdout, /JS_FALLBACK_OK/);
+
+		// McpBridge alias cache folder dedup + app-only UI tool filtering in cache
+		const aliasCacheDir = path.join(mockCacheRoot, "sample");
+		await fsp.mkdir(aliasCacheDir, { recursive: true });
+		await fsp.writeFile(
+			path.join(aliasCacheDir, "echo.json"),
+			JSON.stringify({ name: "echo", description: "Stale alias echo" }),
+			"utf8",
+		);
+		await fsp.writeFile(
+			path.join(aliasCacheDir, "app_hidden.json"),
+			JSON.stringify({ name: "app_hidden", description: "UI only", _meta: { ui: { visibility: ["app"] } } }),
+			"utf8",
+		);
+		const dedupBridge = new McpBridge({
+			configSources: [],
+			pluginsRoot: mockPluginsRoot,
+			userConfigPath: mockUserConfigPath,
+			cacheDir: mockCacheRoot,
+		});
+		const listed = dedupBridge.listServers();
+		const sampleEntries = listed.filter((s) => s.name === "sample" || s.name === "sample-plugin_sample");
+		assert.equal(sampleEntries.length, 1, `Expected alias cache folder to merge into canonical server, got: ${JSON.stringify(sampleEntries)}`);
+		assert.equal(sampleEntries[0].name, "sample-plugin_sample");
+		assert.equal(sampleEntries[0].configured, true);
+		const indexed = dedupBridge.getAllIndexedTools();
+		assert.ok(!indexed.some((t) => t.name === "app_hidden"), "App-only cached tools must be filtered out");
+		const echoTool = indexed.find((t) => t.server === "sample-plugin_sample" && t.name === "echo");
+		assert.equal(echoTool?.description, "Echo from plugin MCP server.", "Canonical folder tool must win over stale alias cache");
+	});
+
+	await test("11. Context Guard KV-cache sharp drop detection (Plan Mode, idle TTL >5m, once-per-drop dedup, compaction & shadow-model immunity)", async () => {
+		const stateFile = path.join(tmpRoot, "ctx-drop-state.json");
+		const env = { CONTEXT_GUARD_STATE_FILE: stateFile };
+
+		// Case A: Sharp drop after exit_plan_mode -> diagnostic notice once per drop, then second drop after rebuild & >5m TTL gap
+		const convDrop = "conv-sharp-drop";
+		const dropTranscript = path.join(tmpRoot, "sharp-drop.jsonl");
+		const t0 = "2026-12-04T10:00:00Z";
+		const t1 = "2026-12-04T10:01:00Z";
+		const t2 = "2026-12-04T10:02:00Z";
+		const t3 = "2026-12-04T10:03:00Z";
+		const t4 = "2026-12-04T10:11:00Z"; // 8 min gap -> >5m TTL
+
+		// Turn 1: 100K (95K cached) -> one-time >=80K soft reminder
+		await fsp.writeFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 10, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t0, input_tokens: 5000, cache_read_tokens: 95000 })}\n`,
+			"utf8",
+		);
+		const r1 = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 10 }), env).stdout);
+		assert.match(r1.injectSteps[0].systemMessage.systemMessage, /Context >=80K/);
+
+		// Turn 2: exit_plan_mode + sharp cache drop 95K -> 10K (total 105K >= 50K, 10K < 0.25 * 95K)
+		await fsp.appendFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 11, type: "TOOL_CALL", name: "exit_plan_mode" })}\n` +
+			`${JSON.stringify({ step_index: 12, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t1, input_tokens: 95000, cache_read_tokens: 10000 })}\n`,
+			"utf8",
+		);
+		const r2 = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 12 }), env).stdout);
+		assert.match(r2.injectSteps[0].systemMessage.systemMessage, /KV-cache dropped \(95K -> 10K/);
+		assert.match(r2.injectSteps[0].systemMessage.systemMessage, /Plan Mode/i);
+		assert.match(r2.injectSteps[0].systemMessage.metadata.user_markdown, /95K → 10K/);
+
+		// Re-invoked on same transcript -> deduplicated {}
+		const r2Dup = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 13 }), env).stdout);
+		assert.deepEqual(r2Dup, {});
+
+		// Turn 3: still low cache (12K) -> does NOT re-fire sharp drop
+		await fsp.appendFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 14, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t2, input_tokens: 98000, cache_read_tokens: 12000 })}\n`,
+			"utf8",
+		);
+		const r3Low = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 14 }), env).stdout);
+		assert.deepEqual(r3Low, {});
+
+		// Turn 4: cache rebuilds to 115K -> silent {}
+		await fsp.appendFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 16, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t3, input_tokens: 5000, cache_read_tokens: 115000 })}\n`,
+			"utf8",
+		);
+		const r4Rebuilt = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 16 }), env).stdout);
+		assert.deepEqual(r4Rebuilt, {});
+
+		// Shadow model entry appended (summarizer, 0 cache) -> ignored cleanly, does NOT trigger drop or model switch
+		await fsp.appendFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 17, type: "PLANNER_RESPONSE", model: "summarizer-v1", created_at: t3, input_tokens: 60000, cache_read_tokens: 0 })}\n`,
+			"utf8",
+		);
+		const r4Shadow = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 17 }), env).stdout);
+		assert.deepEqual(r4Shadow, {});
+
+		// Turn 5: 8-minute idle gap -> second distinct sharp drop 115K -> 5K -> fires ONCE with idle TTL cause
+		await fsp.appendFile(
+			dropTranscript,
+			`${JSON.stringify({ step_index: 18, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t4, input_tokens: 118000, cache_read_tokens: 5000 })}\n`,
+			"utf8",
+		);
+		const r5 = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convDrop, transcriptPath: dropTranscript, initialNumSteps: 18 }), env).stdout);
+		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /KV-cache dropped \(115K -> 5K/);
+		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /idle gap ~8m/i);
+
+		// Case B: Compaction (200K -> 70K, cache 195K -> 10K) must NOT trigger sharp-drop diagnostic
+		const convCompact = "conv-compact-no-drop";
+		const compactTranscript = path.join(tmpRoot, "compact-no-drop.jsonl");
+		await fsp.writeFile(
+			compactTranscript,
+			`${JSON.stringify({ step_index: 20, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t0, input_tokens: 5000, cache_read_tokens: 195000 })}\n`,
+			"utf8",
+		);
+		runContextGuard(JSON.stringify({ conversationId: convCompact, transcriptPath: compactTranscript, initialNumSteps: 20 }), env);
+		await fsp.appendFile(
+			compactTranscript,
+			`${JSON.stringify({ step_index: 21, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: t1, input_tokens: 60000, cache_read_tokens: 10000 })}\n`,
+			"utf8",
+		);
+		// Compaction must suppress both sharp-drop and generic collapse banners (no false alarm right after /compact)
+		const rCompact = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convCompact, transcriptPath: compactTranscript, initialNumSteps: 21 }), env).stdout);
+		assert.deepEqual(rCompact, {}, "Compaction must not trigger sharp-drop or collapse diagnostics");
 	});
 } finally {
 	await bridge.disconnectAll();

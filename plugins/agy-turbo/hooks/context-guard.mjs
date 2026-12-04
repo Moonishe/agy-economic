@@ -1,17 +1,26 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { getModelContextLimit } from "../src/model-limits.mjs";
+import { getModelContextLimit, isShadowModel } from "../src/model-limits.mjs";
 
 const EMPTY_JSON = "{}\n";
 const TAIL_BYTES = 32768;
 const MAX_STATE_ENTRIES = 60;
+const PLAN_MODE_RX = /\b(?:enter_plan_mode|exit_plan_mode)\b/i;
+const ASYNC_SYS_RX = /<SYSTEM_MESSAGE>|\bmanage_task\b/i;
 
 function envInt(name, fallback, minimum = 1) {
 	const raw = process.env[name];
 	if (!raw) return fallback;
 	const parsed = Number.parseInt(raw.trim(), 10);
 	return Number.isFinite(parsed) && parsed >= minimum ? parsed : fallback;
+}
+
+function envFloat(name, fallback, minimum = 0.01, maximum = 0.95) {
+	const raw = process.env[name];
+	if (!raw) return fallback;
+	const parsed = Number.parseFloat(raw.trim());
+	return Number.isFinite(parsed) && parsed >= minimum && parsed <= maximum ? parsed : fallback;
 }
 
 function isDisabled() {
@@ -43,32 +52,98 @@ function readTailText(filePath, maxBytes) {
 	}
 }
 
-function findLatestPlannerUsage(tailText) {
-	if (!tailText) return null;
+function parsePlannerEntry(obj) {
+	if (
+		!obj ||
+		obj.type !== "PLANNER_RESPONSE" ||
+		typeof obj.input_tokens !== "number" ||
+		typeof obj.cache_read_tokens !== "number"
+	) {
+		return null;
+	}
+	const model = typeof obj.model === "string" ? obj.model : "";
+	if (isShadowModel(model)) return null;
+	const inputTokens = Math.max(0, obj.input_tokens);
+	const cacheReadTokens = Math.max(0, obj.cache_read_tokens);
+	const totalCtx = inputTokens + cacheReadTokens;
+	const cachePct = totalCtx > 0 ? Math.round((cacheReadTokens * 100) / totalCtx) : 0;
+	const createdMs = typeof obj.created_at === "string" ? Date.parse(obj.created_at) || 0 : 0;
+	const stepIdx = obj.step_index ?? "";
+	const key = `${stepIdx}|${createdMs}|${inputTokens}|${cacheReadTokens}`;
+	return { inputTokens, cacheReadTokens, totalCtx, cachePct, model, createdMs, key };
+}
+
+function findRecentPlannerUsages(tailText) {
+	if (!tailText) return { latest: null, previous: null, sawPlanMode: false, sawSystemMessage: false };
 	const lines = tailText.split(/\r?\n/);
+	let latest = null;
+	let previous = null;
+	let sawPlanMode = false;
+	let sawSystemMessage = false;
+
 	for (let i = lines.length - 1; i >= 0; i -= 1) {
 		const line = lines[i].trim();
 		if (!line || !line.startsWith("{")) continue;
 		try {
 			const obj = JSON.parse(line);
-			if (
-				obj &&
-				obj.type === "PLANNER_RESPONSE" &&
-				typeof obj.input_tokens === "number" &&
-				typeof obj.cache_read_tokens === "number"
-			) {
-				const inputTokens = Math.max(0, obj.input_tokens);
-				const cacheReadTokens = Math.max(0, obj.cache_read_tokens);
-				const totalCtx = inputTokens + cacheReadTokens;
-				const cachePct = totalCtx > 0 ? Math.round((cacheReadTokens * 100) / totalCtx) : 0;
-				const model = typeof obj.model === "string" ? obj.model : "";
-				return { inputTokens, cacheReadTokens, totalCtx, cachePct, model };
+			const parsed = parsePlannerEntry(obj);
+			if (parsed) {
+				if (!latest) {
+					latest = parsed;
+					continue;
+				}
+				// Check tool_calls on the previous planner turn too (e.g. enter/exit_plan_mode, manage_task)
+				if (Array.isArray(obj.tool_calls)) {
+					for (const tc of obj.tool_calls) {
+						const n = String(tc?.name || "");
+						if (PLAN_MODE_RX.test(n)) sawPlanMode = true;
+						if (ASYNC_SYS_RX.test(n)) sawSystemMessage = true;
+					}
+				}
+				previous = parsed;
+				break;
+			}
+			if (latest && !previous) {
+				if (PLAN_MODE_RX.test(line)) sawPlanMode = true;
+				if (ASYNC_SYS_RX.test(line)) sawSystemMessage = true;
 			}
 		} catch {
 			// Skip partial first line or malformed line
 		}
 	}
-	return null;
+	return { latest, previous, sawPlanMode, sawSystemMessage };
+}
+
+function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapMs, sawPlanMode, sawSystemMessage }) {
+	if (modelSwitched) {
+		return {
+			ru: `смена модели (${switchFromModel} → ${switchToModel})`,
+			en: `model switch (${switchFromModel} -> ${switchToModel})`,
+		};
+	}
+	if (gapMs >= 300_000) {
+		const mins = Math.max(5, Math.round(gapMs / 60_000));
+		return {
+			ru: `пауза ~${mins} мин (TTL кэша >5 мин)`,
+			en: `idle gap ~${mins}m (>5m cache TTL)`,
+		};
+	}
+	if (sawPlanMode) {
+		return {
+			ru: "переключение Plan Mode (enter/exit_plan_mode)",
+			en: "Plan Mode toggle (enter/exit_plan_mode)",
+		};
+	}
+	if (sawSystemMessage) {
+		return {
+			ru: "фоновый <SYSTEM_MESSAGE> / manage_task",
+			en: "async background <SYSTEM_MESSAGE> / manage_task",
+		};
+	}
+	return {
+		ru: "изменение префикса, Plan Mode или пауза >5 мин",
+		en: "prefix change, Plan Mode toggle, or >5m idle TTL",
+	};
 }
 
 function loadState(stateFile) {
@@ -183,7 +258,8 @@ async function main() {
 		return;
 	}
 
-	const usage = findLatestPlannerUsage(readTailText(transcriptPath, TAIL_BYTES));
+	const recent = findRecentPlannerUsages(readTailText(transcriptPath, TAIL_BYTES));
+	const usage = recent.latest;
 	if (!usage || usage.totalCtx <= 0) {
 		process.stdout.write(EMPTY_JSON);
 		return;
@@ -194,6 +270,9 @@ async function main() {
 	const warn2 = envInt("CONTEXT_GUARD_WARN_2", Math.round(maxCtx * 0.85), warn1 + 10000);
 	const collapseMinCtx = envInt("CONTEXT_GUARD_COLLAPSE_MIN_CTX", 50000, 10000);
 	const collapseMaxPct = envInt("CONTEXT_GUARD_COLLAPSE_MAX_PCT", 30, 1);
+	const kvReminderCtx = envInt("CONTEXT_GUARD_KV_REMINDER_CTX", 80000, 10000);
+	const dropMinPrevCache = envInt("CONTEXT_GUARD_DROP_MIN_PREV_CACHE", 30000, 1000);
+	const dropRatio = envFloat("CONTEXT_GUARD_DROP_RATIO", 0.25, 0.01, 0.95);
 
 	const targetLevel = usage.totalCtx >= warn2 ? 2 : usage.totalCtx >= warn1 ? 1 : 0;
 	const isCollapse = usage.totalCtx >= collapseMinCtx && usage.cachePct < collapseMaxPct;
@@ -209,8 +288,17 @@ async function main() {
 
 	const state = loadState(stateFile);
 	const prev = state[convId] || {};
-	const prevTotalCtx = Number(prev.totalCtx) || 0;
-	const prevModel = typeof prev.model === "string" ? prev.model : "";
+	const hasPrevState = Object.keys(prev).length > 0;
+	const prevTotalCtx = Number(prev.totalCtx) || (recent.previous ? recent.previous.totalCtx : 0);
+	const prevCache =
+		typeof prev.cacheReadTokens === "number" && Number.isFinite(prev.cacheReadTokens)
+			? prev.cacheReadTokens
+			: recent.previous
+				? recent.previous.cacheReadTokens
+				: 0;
+	const prevPlannerMs =
+		Number(prev.lastPlannerMs) || (recent.previous?.createdMs ? recent.previous.createdMs : 0);
+	const prevModel = typeof prev.model === "string" ? prev.model : recent.previous?.model || "";
 	const normPrevModel = normalizeModelName(prevModel);
 	const normUsageModel = normalizeModelName(usage.model);
 	const normPayloadModel = normalizeModelName(payload?.modelName);
@@ -238,53 +326,95 @@ async function main() {
 		? prev.heavyCollapseSteps.filter((s) => Number.isFinite(s) && initialNumSteps - s <= 50)
 		: [];
 
-	if (targetLevel === 0 && !isCollapse && !modelSwitched) {
-		if (wasCompacted || prevTotalCtx !== usage.totalCtx || normPrevModel !== effectiveModel) {
-			state[convId] = {
-				level: 0,
-				totalCtx: usage.totalCtx,
-				model: effectiveModel,
-				lastCollapseStep: prev.lastCollapseStep,
-				heavyCollapseSteps: prevHeavyCollapses,
-				updatedAt: Date.now(),
-			};
-			saveStateAtomic(stateFile, state);
-		}
-		process.stdout.write(EMPTY_JSON);
-		return;
-	}
+	const isSharpDrop =
+		!wasCompacted &&
+		usage.totalCtx >= collapseMinCtx &&
+		prevCache >= dropMinPrevCache &&
+		usage.cacheReadTokens < prevCache * dropRatio;
+	const fireSharpDrop = isSharpDrop && usage.key !== prev.lastDropKey;
 
 	const fireLevel = targetLevel > prevLevel;
-	const fireCollapse = isCollapse && initialNumSteps - prevCollapseStep >= 10;
+	const fireCollapse = !wasCompacted && !fireSharpDrop && isCollapse && initialNumSteps - prevCollapseStep >= 10;
+	const fireKvReminder = !prev.kvReminderSent && usage.totalCtx >= kvReminderCtx;
 
-	if (!fireLevel && !fireCollapse && !modelSwitched) {
-		process.stdout.write(EMPTY_JSON);
-		return;
-	}
+	const shouldEmitSoftReminder = fireKvReminder && !modelSwitched && !fireSharpDrop && !fireCollapse;
+	const willEmit = fireLevel || fireCollapse || fireSharpDrop || modelSwitched || shouldEmitSoftReminder;
 
+	const countedCollapse = fireCollapse || fireSharpDrop;
 	const nextHeavyCollapses =
-		fireCollapse && usage.totalCtx >= 150_000
+		countedCollapse && usage.totalCtx >= 150_000
 			? [...prevHeavyCollapses, initialNumSteps]
 			: prevHeavyCollapses;
-	const repeatedHeavyCollapse = fireCollapse && nextHeavyCollapses.length >= 3;
+	const repeatedHeavyCollapse = countedCollapse && nextHeavyCollapses.length >= 3;
 
-	state[convId] = {
-		level: Math.max(prevLevel, targetLevel),
+	const nextLevel = wasCompacted ? targetLevel : Math.max(prevLevel, targetLevel);
+	const nextKvReminderSent = Boolean(prev.kvReminderSent || fireKvReminder || modelSwitched || countedCollapse);
+	const nextLastDropKey = fireSharpDrop ? usage.key : prev.lastDropKey;
+	const nextState = {
+		level: nextLevel,
 		totalCtx: usage.totalCtx,
+		cacheReadTokens: usage.cacheReadTokens,
 		model: effectiveModel,
-		lastCollapseStep: fireCollapse ? initialNumSteps : prev.lastCollapseStep,
+		lastPlannerMs: usage.createdMs || prevPlannerMs || 0,
+		kvReminderSent: nextKvReminderSent,
+		...(nextLastDropKey ? { lastDropKey: nextLastDropKey } : {}),
+		lastCollapseStep: countedCollapse ? initialNumSteps : prev.lastCollapseStep,
 		heavyCollapseSteps: nextHeavyCollapses,
 		updatedAt: Date.now(),
 	};
-	saveStateAtomic(stateFile, state);
+
+	const stateChanged =
+		!hasPrevState ||
+		wasCompacted ||
+		prev.level !== nextState.level ||
+		prev.totalCtx !== nextState.totalCtx ||
+		prev.cacheReadTokens !== nextState.cacheReadTokens ||
+		normPrevModel !== effectiveModel ||
+		prev.kvReminderSent !== nextState.kvReminderSent ||
+		prev.lastDropKey !== nextState.lastDropKey ||
+		prev.lastCollapseStep !== nextState.lastCollapseStep ||
+		prevHeavyCollapses.length !== nextHeavyCollapses.length;
+
+	if (stateChanged) {
+		state[convId] = nextState;
+		saveStateAtomic(stateFile, state);
+	}
+
+	if (!willEmit) {
+		process.stdout.write(EMPTY_JSON);
+		return;
+	}
 
 	const ctxLabel = formatK(usage.totalCtx);
 	const maxLabel = formatK(maxCtx);
 	const pctOfMax = Math.round((usage.totalCtx * 100) / maxCtx);
+	const gapMs = usage.createdMs > 0 && prevPlannerMs > 0 ? usage.createdMs - prevPlannerMs : 0;
+	const dropCause = fireSharpDrop
+		? diagnoseDropCause({
+				modelSwitched,
+				switchFromModel,
+				switchToModel,
+				gapMs,
+				sawPlanMode: recent.sawPlanMode,
+				sawSystemMessage: recent.sawSystemMessage,
+			})
+		: null;
+
 	const parts = [];
-	if (modelSwitched) {
+	if (modelSwitched && !fireSharpDrop) {
 		parts.push(
 			`🔀 **Смена модели (${switchFromModel} → ${switchToModel}) на ${ctxLabel}** — это сбрасывает KV-кэш. Держите 1 чат на одной модели или выносите тяжёлый шаг в субагент.`,
+		);
+	}
+	if (fireSharpDrop) {
+		const modelTag = usage.model ? ` (${usage.model})` : "";
+		parts.push(
+			`❄️ **Резкий сброс KV-кэша (${formatK(prevCache)} → ${formatK(usage.cacheReadTokens)}, ${usage.cachePct}% на ${ctxLabel}${modelTag})** — вероятная причина: ${dropCause.ru}.`,
+		);
+	}
+	if (shouldEmitSoftReminder) {
+		parts.push(
+			`🛡️ **Защита KV-кэша (${ctxLabel}, кэш ${usage.cachePct}%)** — не переключайте модель и Plan Mode в этом чате; при ≥150K делегируйте массовый просмотр картинок в субагент.`,
 		);
 	}
 	if (fireLevel) {
@@ -309,10 +439,14 @@ async function main() {
 	let modelNote = "";
 	if (repeatedHeavyCollapse) {
 		modelNote = "[context-guard] Repeated KV-cache drops at >=150K. Suggest /compact to user; avoid exit_plan_mode or model switches.";
+	} else if (fireSharpDrop) {
+		modelNote = `[context-guard] KV-cache dropped (${formatK(prevCache)} -> ${formatK(usage.cacheReadTokens)} at ${ctxLabel}; likely cause: ${dropCause.en}). Keep 1 model/chat, avoid Plan Mode toggles; suggest /compact if context is high.`;
 	} else if (modelSwitched) {
 		modelNote = "[context-guard] Model switched at >=80K (KV-cache reset). Keep 1 model/chat; avoid exit_plan_mode.";
 	} else if (fireCollapse) {
 		modelNote = "[context-guard] KV-cache dropped. Avoid exit_plan_mode or model switches at >=80K; suggest /compact if context is high.";
+	} else if (shouldEmitSoftReminder) {
+		modelNote = "[context-guard] Context >=80K: keep 1 model/chat, avoid Plan Mode toggles (breaks KV-cache), and delegate bulk/non-trivial images to a subagent at >=150K.";
 	}
 
 	process.stdout.write(

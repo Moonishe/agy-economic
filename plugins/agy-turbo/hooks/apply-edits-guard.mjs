@@ -5,11 +5,14 @@ const ALLOW_JSON = '{"decision":"allow"}\n';
 const MAX_INSPECT_BYTES = 2 * 1024 * 1024;
 const MAX_REPORTED_LINES = 6;
 
-function resolveEditFilePath(rawPath, payload) {
+function resolveEditFilePath(rawPath, args, payload) {
 	if (typeof rawPath !== "string" || !rawPath.trim()) return null;
 	const cleaned = rawPath.trim();
 	if (path.isAbsolute(cleaned)) return cleaned;
-	const roots = Array.isArray(payload?.workspacePaths) ? payload.workspacePaths : [];
+	const roots = [];
+	if (typeof args?.cwd === "string" && args.cwd.trim()) roots.push(args.cwd.trim());
+	if (typeof payload?.cwd === "string" && payload.cwd.trim()) roots.push(payload.cwd.trim());
+	if (Array.isArray(payload?.workspacePaths)) roots.push(...payload.workspacePaths);
 	for (const root of roots) {
 		if (typeof root !== "string" || !root.trim()) continue;
 		const candidate = path.resolve(root, cleaned);
@@ -22,15 +25,17 @@ function findExactMatchLines(text, needle) {
 	const lines = [];
 	let pos = 0;
 	let count = 0;
+	let lineNo = 1;
+	let scannedIdx = 0;
 	while (pos <= text.length) {
 		const idx = text.indexOf(needle, pos);
 		if (idx === -1) break;
 		count += 1;
 		if (lines.length < MAX_REPORTED_LINES) {
-			let lineNo = 1;
-			for (let i = 0; i < idx; i++) {
+			for (let i = scannedIdx; i < idx; i++) {
 				if (text.charCodeAt(i) === 10) lineNo += 1;
 			}
+			scannedIdx = idx;
 			lines.push(lineNo);
 		}
 		pos = idx + Math.max(1, needle.length);
@@ -42,9 +47,9 @@ function findAmbiguousTargetReason(args, payload) {
 	if (args.dryRun === true || !Array.isArray(args.edits)) return null;
 	const fileTextCache = new Map();
 	for (const edit of args.edits) {
-		if (!edit || typeof edit !== "object" || edit.createFile === true) continue;
+		if (!edit || typeof edit !== "object" || edit.createFile === true || typeof edit.create === "string") continue;
 		if (!Array.isArray(edit.hunks) || edit.hunks.length === 0) continue;
-		const filePath = resolveEditFilePath(edit.path, payload);
+		const filePath = resolveEditFilePath(edit.path, args, payload);
 		if (!filePath) continue;
 
 		let text = fileTextCache.get(filePath);

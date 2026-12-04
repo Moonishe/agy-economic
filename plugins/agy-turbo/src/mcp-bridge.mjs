@@ -225,19 +225,28 @@ export class McpBridge {
 				} catch {
 					continue;
 				}
-				const toolsMap = new Map();
+				const canonicalName = this.#resolveServerName(folderName);
+				const isCanonicalFolder = folderName === canonicalName;
+				const existingMap = this.schemaIndex.get(canonicalName) ?? new Map();
+				let addedOrUpdated = false;
 				for (const file of files) {
 					const toolDoc = readJsonSafe(path.join(serverDir, file));
 					if (!toolDoc?.name) continue;
-					toolsMap.set(toolDoc.name, {
+					const vis = toolDoc?._meta?.ui?.visibility;
+					if (Array.isArray(vis) && vis.includes("app") && !vis.includes("model")) {
+						continue;
+					}
+					if (!isCanonicalFolder && existingMap.has(toolDoc.name)) continue;
+					existingMap.set(toolDoc.name, {
 						name: toolDoc.name,
 						description: typeof toolDoc.description === "string" ? toolDoc.description : "",
 						inputSchema: normalizeSchema(toolDoc),
 						source: "cache",
 					});
+					addedOrUpdated = true;
 				}
-				if (toolsMap.size > 0) {
-					this.schemaIndex.set(folderName, toolsMap);
+				if (addedOrUpdated && existingMap.size > 0) {
+					this.schemaIndex.set(canonicalName, existingMap);
 				}
 			}
 		}

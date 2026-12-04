@@ -12,5 +12,5 @@ trigger: always_on
   - **Cap hunk count**: for `>15` mechanical hunks in one file or bulk refactors, use `mcp_agy-turbo_repl_execute` (`astRewrite` or script) instead of `30–70`-hunk `apply_edits` payloads (prevents overlaps and typos).
 - **Prefix-cache synergy with `external-models` MCP sessions**:
   - Before calling `ask_external_model` / `start_external_task`, use `quick_outline` or `batch_search` to pinpoint exact symbol/function line ranges, then pass compact `path:start-end` slices into `file_paths` with a reusable `session_id` (instead of attaching whole files or broad directories).
-  - Reuse the same `session_id` for follow-up questions on that topic: `external-models` locks the `system` prompt and deduplicates `attached_files` automatically, so do not re-read or re-attach already-sent slices—only attach newly discovered ranges from `batch_search` / `quick_outline`.
+  - Reuse the same `session_id` for follow-up questions on that topic: `external-models` locks the `system` prompt, deduplicates unchanged `attached_files` (including sub-ranges), and automatically re-sends a file if it changed on disk—so only pass newly discovered or edited ranges from `batch_search` / `quick_outline`.
   - Use `manage_external_session` (`list`, `get_history`, `clear`, `delete`) to inspect or clean up sessions rather than re-sending context from scratch.
