@@ -20,6 +20,16 @@
             "timeout": 2
           }
         ]
+      },
+      {
+        "matcher": "mcp_agy-fast_fast_batch_search",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/batch-search-guard.mjs",
+            "timeout": 2
+          }
+        ]
       }
     ]
   },

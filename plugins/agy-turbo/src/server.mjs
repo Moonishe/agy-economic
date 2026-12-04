@@ -167,7 +167,6 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 					shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
 					maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
 				},
-				required: ["command"],
 			},
 		},
 	],
@@ -221,7 +220,13 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 	}
 
 	if (name === "run_quiet") {
-		if (typeof args.command !== "string" || args.command.trim() === "") {
+		const command =
+			typeof args.command === "string" && args.command.trim() !== ""
+				? args.command
+				: typeof args.cmd === "string" && args.cmd.trim() !== ""
+					? args.cmd
+					: "";
+		if (!command) {
 			return {
 				content: [{ type: "text", text: "run_quiet requires a non-empty `command` string." }],
 				isError: true,
@@ -232,7 +237,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 		}
 		try {
 			const res = await execRunQuiet(defaultCwd, {
-				command: args.command,
+				command,
 				cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
 				timeoutMs: args.timeoutMs,
 				shell: args.shell,

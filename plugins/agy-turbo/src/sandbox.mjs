@@ -12,7 +12,7 @@ import { buildLocalTools } from "./tools-local.mjs";
 const DEFAULT_TIMEOUT_MS = 60_000;
 const HEAVY_DEFAULT_TIMEOUT_MS = 170_000;
 const MAX_TIMEOUT_MS = 170_000;
-const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test)\b/;
+const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test|external-models|ask_external_model|start_external_task|manage_external_session)\b/;
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
 const MAX_OUTPUT_CHARS_CAP = 24_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;

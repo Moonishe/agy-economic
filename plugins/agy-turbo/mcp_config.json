@@ -11,6 +11,9 @@
         },
         "search_tools": {
           "eager": true
+        },
+        "run_quiet": {
+          "eager": true
         }
       }
     }

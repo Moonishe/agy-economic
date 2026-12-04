@@ -1402,6 +1402,23 @@ async function execAstExtract(
 	};
 }
 
+function buildRunQuietTimeoutHint(command, effTimeout, totalLines, cleanLines) {
+	const secs = Math.round(effTimeout / 1000);
+	const cmd = String(command || "");
+	const isCargoTest = /\bcargo\s+test\b/i.test(cmd);
+	const isScopedCargoTest = /(?:^|\s)(?:-p|--package|--test|--bin|--lib|--example)\b/.test(cmd);
+	if (isCargoTest && (/\s--workspace\b/.test(cmd) || !isScopedCargoTest)) {
+		return `Timed out at ${secs}s on full/unfiltered cargo test — narrow scope (e.g. cargo test -p <crate> <test_filter>) or use run_command for full workspace/cold runs`;
+	}
+	if (/\bcargo\s+build\b[^\n]*--release\b|\btauri\s+build\b/i.test(cmd)) {
+		return `Timed out at ${secs}s on release/cold build — use run_command for >170s builds or cargo check -p <crate>`;
+	}
+	if (totalLines > 0 && cleanLines === 0) {
+		return `Timed out at ${secs}s while compiling/fetching dependencies — rerun via run_command for cold builds or narrow scope (e.g. cargo test -p <crate>)`;
+	}
+	return `Timed out at ${secs}s — rerun via run_command or narrow scope (e.g. cargo test -p <crate>)`;
+}
+
 export async function execRunQuiet(
 	cwd,
 	{ command, cwd: subCwd, timeoutMs = 165_000, env, maxLines = 35, shell = "auto" } = {},
@@ -1420,13 +1437,14 @@ export async function execRunQuiet(
 	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
 
 	if (res.exitCode === 0 && !res.timedOut) {
+		const summarySource = clean.length > 0 ? clean : allLines;
 		return {
 			ok: true,
 			exitCode: 0,
 			shellUsed: usePwsh ? "pwsh" : "bash",
 			wallMs: res.wallMs,
 			totalLines: allLines.length,
-			summary: clean.slice(-Math.min(10, cap)),
+			summary: summarySource.slice(-Math.min(10, cap)),
 		};
 	}
 
@@ -1444,7 +1462,8 @@ export async function execRunQuiet(
 			}
 		}
 	}
-	const tail = clean.slice(-Math.min(15, cap)).map((l) => l.slice(0, 260));
+	const tailSource = clean.length > 0 ? clean : allLines;
+	const tail = tailSource.slice(-Math.min(15, cap)).map((l) => l.slice(0, 260));
 	return {
 		ok: false,
 		...(res.timedOut ? { timedOut: true } : {}),
@@ -1455,9 +1474,7 @@ export async function execRunQuiet(
 		errors: picked.length > 0 ? picked : tail,
 		tail: picked.length > 0 ? tail.slice(-8) : [],
 		...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
-		...(res.timedOut
-			? { hint: `Timed out at ${Math.round(effTimeout / 1000)}s — rerun via run_command or narrow scope (e.g. cargo test -p <crate>)` }
-			: {}),
+		...(res.timedOut ? { hint: buildRunQuietTimeoutHint(command, effTimeout, allLines.length, clean.length) } : {}),
 	};
 }
 

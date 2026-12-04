@@ -275,6 +275,11 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			const quietJson = JSON.parse(quietRes.content[0].text);
 			assert.equal(quietJson.ok, true);
 			assert.match(quietJson.summary[0], /^v\d+/);
+			const quietAliasRes = await client.callTool("run_quiet", { cmd: "node -v" });
+			const quietAliasJson = JSON.parse(quietAliasRes.content[0].text);
+			assert.equal(quietAliasJson.ok, true);
+			const quietMissingRes = await client.callTool("run_quiet", {});
+			assert.equal(quietMissingRes.isError, true);
 		} finally {
 			await client.close();
 		}
@@ -487,6 +492,158 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const ag3 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }, { path: "b" }], bestEffort: false } } })).stdout);
 		assert.deepEqual(ag3, { decision: "allow" });
 
+		// Ambiguous bare 1-line target on an existing file -> pre-flight deny with line numbers;
+		// adding startLine/endLine or replaceAll: true or unique context -> allowed cleanly.
+		const dupFile = path.join(workDir, "dup-target.ts");
+		await fsp.writeFile(
+			dupFile,
+			Array.from({ length: 320 }, (_, i) => (i === 10 || i === 150 || i === 300 ? "  return ok;" : `  const v${i} = ${i};`)).join("\n"),
+			"utf8",
+		);
+		const agAmbig = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: { edits: [{ path: "dup-target.ts", hunks: [{ target: "  return ok;", replacement: "  return done;" }] }] },
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(agAmbig.decision, "deny");
+		assert.match(agAmbig.reason, /matched 3 times/);
+		assert.match(agAmbig.reason, /11, 151, 301/);
+
+		const agBounded = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: {
+							edits: [
+								{ path: "dup-target.ts", hunks: [{ target: "  return ok;", replacement: "  return done;", startLine: 10, endLine: 15 }] },
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.deepEqual(agBounded, { decision: "allow" });
+
+		const agReplaceAll = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: {
+							edits: [
+								{ path: "dup-target.ts", hunks: [{ target: "  return ok;", replacement: "  return done;", replaceAll: true }] },
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.deepEqual(agReplaceAll, { decision: "allow" });
+
+		const agUniqueCtx = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: {
+							edits: [
+								{ path: "dup-target.ts", hunks: [{ target: "  const v9 = 9;\n  return ok;\n  const v11 = 11;", replacement: "  const v9 = 9;\n  return done;\n  const v11 = 11;" }] },
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.deepEqual(agUniqueCtx, { decision: "allow" });
+
+		// mcp_config.json exposes run_quiet eagerly alongside execute & search_tools
+		const mcpCfg = JSON.parse(await fsp.readFile(path.join(pluginRoot, "mcp_config.json"), "utf8"));
+		assert.equal(mcpCfg.mcpServers?.repl?.tools?.run_quiet?.eager, true);
+
+		// batch-search-guard normalizes contextLines > 10, type="files_with_matches", and outputMode="glob"
+		const runBatchGuard = (stdinText) =>
+			spawnSync(process.execPath, [path.join(pluginRoot, "hooks", "batch-search-guard.mjs")], {
+				input: stdinText,
+				encoding: "utf8",
+			});
+		const bg1 = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: {
+							maxChars: 20000,
+							queries: [
+								{ type: "text", pattern: "foo", contextLines: "25", maxResults: 500 },
+								{ type: "files_with_matches", pattern: "bar" },
+								{ type: "files_with_matches", pattern: "foo|bar" },
+								{ type: "glob", pattern: "**/*.ts", outputMode: "paths" },
+								{ type: "text", pattern: "baz", outputMode: "lines" },
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(bg1.decision, "allow");
+		assert.equal(bg1.overwrite.maxChars, 8800);
+		assert.equal(bg1.overwrite.queries[0].contextLines, 10);
+		assert.equal(bg1.overwrite.queries[0].maxResults, 200);
+		assert.equal(bg1.overwrite.queries[1].type, "text");
+		assert.equal(bg1.overwrite.queries[1].outputMode, "files_with_matches");
+		assert.equal(bg1.overwrite.queries[2].type, "regex");
+		assert.equal(bg1.overwrite.queries[2].outputMode, "files_with_matches");
+		assert.equal(bg1.overwrite.queries[3].outputMode, "files_with_matches");
+		assert.equal(bg1.overwrite.queries[4].outputMode, "content");
+
+		// Unknown query key (path2) and top-level pattern -> deny with clear schema hint
+		const bgUnknownKey = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: { queries: [{ type: "text", pattern: "x", path2: "src" }] },
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(bgUnknownKey.decision, "deny");
+		assert.match(bgUnknownKey.reason, /path2/);
+
+		const bgTopPattern = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: { pattern: "foo", queries: [{ type: "text", pattern: "bar" }] },
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(bgTopPattern.decision, "deny");
+		assert.match(bgTopPattern.reason, /top-level `pattern`/);
+		const bgValid = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: { queries: [{ type: "regex", pattern: "x", contextLines: 5 }] },
+					},
+				}),
+			).stdout,
+		);
+		assert.deepEqual(bgValid, { decision: "allow" });
+
 		// Write fixture Rust + Svelte files into workDir
 		const rsFile = path.join(workDir, "sample.rs");
 		await fsp.writeFile(
@@ -596,6 +753,53 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(resOrphan.timedOut, true);
 		assert.ok(resOrphan.wallMs < 5000, `orphan pipe-holder took too long: ${resOrphan.wallMs}ms`);
 		if (resOrphan.fullOutputPath) await fsp.rm(resOrphan.fullOutputPath, { force: true });
+	});
+
+	await test("9. execRunQuiet preserves noise-only output on timeout/success and gives actionable cargo test timeout hint", async () => {
+		// Timeout with ONLY NOISE_BUILD_LINE_RX lines -> errors must NOT be empty when allLines.length > 0
+		const noiseTimeoutCmd = process.platform === "win32"
+			? 'Write-Host "   Compiling serde v1.0.200"; Write-Host "   Downloading tokio v1.38.0"; Write-Host "   Checking my-crate v0.1.0"; Start-Sleep -Seconds 4'
+			: 'echo "   Compiling serde v1.0.200"; echo "   Downloading tokio v1.38.0"; echo "   Checking my-crate v0.1.0"; sleep 4';
+		const resNoiseTimeout = await execRunQuiet(workDir, {
+			command: noiseTimeoutCmd,
+			timeoutMs: 1200,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resNoiseTimeout.ok, false);
+		assert.equal(resNoiseTimeout.timedOut, true);
+		assert.ok(resNoiseTimeout.totalLines >= 3, `expected >=3 lines, got ${resNoiseTimeout.totalLines}`);
+		assert.ok(Array.isArray(resNoiseTimeout.errors) && resNoiseTimeout.errors.length >= 3, "errors must fall back to allLines when clean is empty");
+		assert.ok(resNoiseTimeout.errors.some((l) => l.includes("Compiling serde")));
+		assert.ok(resNoiseTimeout.errors.some((l) => l.includes("Checking my-crate")));
+		assert.match(resNoiseTimeout.hint || "", /compiling\/fetching dependencies.*run_command/i);
+		if (resNoiseTimeout.fullOutputPath) await fsp.rm(resNoiseTimeout.fullOutputPath, { force: true });
+
+		// Exit 0 with ONLY noise lines -> summary must NOT be empty
+		const noiseOkCmd = process.platform === "win32"
+			? 'Write-Host "   Compiling tiny v0.1.0"; Write-Host "   Fresh tiny v0.1.0"'
+			: 'echo "   Compiling tiny v0.1.0"; echo "   Fresh tiny v0.1.0"';
+		const resNoiseOk = await execRunQuiet(workDir, {
+			command: noiseOkCmd,
+			timeoutMs: 5000,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resNoiseOk.ok, true);
+		assert.equal(resNoiseOk.totalLines, 2);
+		assert.ok(resNoiseOk.summary.length === 2, `expected non-empty summary, got ${JSON.stringify(resNoiseOk.summary)}`);
+
+		// Unfiltered cargo test timeout -> actionable cargo test -p <crate> hint (simulated via echo + sleep with 'cargo test' in comment/command)
+		const cargoSimCmd = process.platform === "win32"
+			? '# cargo test --workspace\nWrite-Host "   Compiling app v0.1.0"; Start-Sleep -Seconds 4'
+			: '# cargo test --workspace\necho "   Compiling app v0.1.0"; sleep 4';
+		const resCargoHint = await execRunQuiet(workDir, {
+			command: cargoSimCmd,
+			timeoutMs: 1200,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resCargoHint.ok, false);
+		assert.equal(resCargoHint.timedOut, true);
+		assert.match(resCargoHint.hint || "", /full\/unfiltered cargo test.*cargo test -p <crate>.*run_command/i);
+		if (resCargoHint.fullOutputPath) await fsp.rm(resCargoHint.fullOutputPath, { force: true });
 	});
 } finally {
 	await bridge.disconnectAll();

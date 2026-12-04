@@ -129,8 +129,9 @@ export class McpBridge {
 
 	#resolveServerName(name) {
 		if (!name || typeof name !== "string") return name;
-		if (this.servers.has(name) || this.schemaIndex.has(name)) return name;
-		return this.aliases.get(name) ?? name;
+		if (this.servers.has(name)) return name;
+		if (this.aliases.has(name)) return this.aliases.get(name);
+		return name;
 	}
 
 	reloadConfigsAndCache() {
@@ -337,10 +338,11 @@ export class McpBridge {
 						stderr: "pipe",
 					});
 
+		const defaultTimeoutMs = /(?:^|_)external-models$/i.test(serverName) ? 165_000 : 60_000;
 		const client = new McpClient({
 			name: "agy-turbo-gateway",
 			version: "1.1.0",
-			requestTimeoutMs: Number(config.timeout) > 0 ? Number(config.timeout) : 60_000,
+			requestTimeoutMs: Number(config.timeout) > 0 ? Number(config.timeout) : defaultTimeoutMs,
 			roots: () => this.getRoots(),
 		});
 
@@ -359,6 +361,10 @@ export class McpBridge {
 			const liveToolsList = await client.listTools();
 			const toolsMap = new Map();
 			for (const t of liveToolsList) {
+				const vis = t?._meta?.ui?.visibility;
+				if (Array.isArray(vis) && vis.includes("app") && !vis.includes("model")) {
+					continue;
+				}
 				toolsMap.set(t.name, {
 					name: t.name,
 					description: typeof t.description === "string" ? t.description : "",
