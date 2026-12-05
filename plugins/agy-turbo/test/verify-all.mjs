@@ -317,8 +317,8 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const rExplicit = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 50, EndLine: 120 } } }));
 		assert.deepEqual(JSON.parse(rExplicit.stdout), { decision: "allow" });
 
-		// Wide explicit range (e - s + 1 >= 400, e.g. 1..400 = 400 lines) -> capped to s..s+299
-		const rWide = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 1, EndLine: 400 } } }));
+		// Wide explicit range (e - s + 1 > 400, e.g. 1..401 = 401 lines) -> capped to s..s+299
+		const rWide = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 1, EndLine: 401 } } }));
 		assert.deepEqual(JSON.parse(rWide.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 300 } });
 
 		// StartLine-only read on 500-line file (totalLines - s + 1 >= 400) -> capped to s + 399
@@ -1052,6 +1052,28 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(res.remaining, 1);
 		const left = (await fsp.readdir(ovDir)).sort();
 		assert.deepEqual(left, ["keep-me.json", "out-2000-ghi789.txt"]);
+	});
+
+	await test("13. Plugin manifest, skill frontmatter, and rules byte budget validation", async () => {
+		const manifest = JSON.parse(await fsp.readFile(path.join(pluginRoot, "plugin.json"), "utf8"));
+		assert.ok(typeof manifest.name === "string" && manifest.name.length > 0);
+		assert.ok(typeof manifest.version === "string" && /^\d+\.\d+\.\d+/.test(manifest.version));
+
+		const rulesDir = path.join(pluginRoot, "rules");
+		for (const file of await fsp.readdir(rulesDir)) {
+			if (!file.endsWith(".md")) continue;
+			const st = await fsp.stat(path.join(rulesDir, file));
+			assert.ok(st.size <= 24 * 1024, `Rule ${file} exceeds 24 KB (${st.size} B)`);
+		}
+
+		const skillsDir = path.join(pluginRoot, "skills");
+		for (const dir of await fsp.readdir(skillsDir)) {
+			const skillMd = path.join(skillsDir, dir, "SKILL.md");
+			const raw = await fsp.readFile(skillMd, "utf8").catch(() => null);
+			if (raw === null) continue;
+			assert.ok(/^---\r?\n[\s\S]*?\r?\n---/.test(raw), `Skill ${dir}/SKILL.md missing YAML frontmatter`);
+			assert.ok(/name:\s*\S+/.test(raw) && /description:\s*\S+/.test(raw), `Skill ${dir}/SKILL.md missing name/description`);
+		}
 	});
 } finally {
 	await bridge.disconnectAll();

@@ -14,7 +14,7 @@ const DEFAULT_GREP_LIMIT = 200;
 const CATASTROPHIC_RX =
 	/(?:Remove-Item|ri|rm|del|rd|rmdir)\s+[^\n;|]*(?:-Recurse|-r|\/s)[^\n;|]*\s+["']?(?:[A-Za-z]:\\(?:Windows|Users(?:\\[^\\/\s"';|]+)?)?|\/(?:home(?:\/[^/\s"';|]+)?)?|~\/?)["']?\s*(?:$|[;|])/i;
 
-const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build"]);
+const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "__pycache__", ".next", "dist", "build", "target", "coverage"]);
 
 function isPlainObject(value) {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -387,8 +387,13 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			child.stdin?.end(stdin, typeof stdin === "string" ? "utf8" : undefined);
 		}
 
+		const MAX_STREAM_CAPTURE_BYTES = 16 * 1024 * 1024;
 		const stdoutChunks = [];
 		const stderrChunks = [];
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		let stdoutCapped = false;
+		let stderrCapped = false;
 		let settled = false;
 		let timedOut = false;
 		let aborted = false;
@@ -484,9 +489,33 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 				: null;
 		if (timer) timer.unref();
 		signal?.addEventListener("abort", onAbort, { once: true });
+		if (signal?.aborted) {
+			onAbort();
+		}
 
-		child.stdout?.on("data", (chunk) => stdoutChunks.push(chunk));
-		child.stderr?.on("data", (chunk) => stderrChunks.push(chunk));
+		const pushCapped = (chunks, currentBytes, cappedFlag, chunk) => {
+			if (cappedFlag) return { bytes: currentBytes, capped: true };
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			const remaining = MAX_STREAM_CAPTURE_BYTES - currentBytes;
+			if (remaining <= 0) return { bytes: currentBytes, capped: true };
+			if (buf.length <= remaining) {
+				chunks.push(buf);
+				return { bytes: currentBytes + buf.length, capped: false };
+			}
+			chunks.push(buf.subarray(0, remaining));
+			return { bytes: currentBytes + remaining, capped: true };
+		};
+
+		child.stdout?.on("data", (chunk) => {
+			const res = pushCapped(stdoutChunks, stdoutBytes, stdoutCapped, chunk);
+			stdoutBytes = res.bytes;
+			stdoutCapped = res.capped;
+		});
+		child.stderr?.on("data", (chunk) => {
+			const res = pushCapped(stderrChunks, stderrBytes, stderrCapped, chunk);
+			stderrBytes = res.bytes;
+			stderrCapped = res.capped;
+		});
 
 		child.on("error", (err) => {
 			if (err?.code === "ENOENT" && cwd && !fs.existsSync(cwd)) {

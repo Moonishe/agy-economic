@@ -36,7 +36,9 @@ function isPlainObject(value) {
 function formatValue(val) {
 	if (typeof val === "string") return val;
 	try {
-		return JSON.stringify(val, null, 2);
+		const compact = JSON.stringify(val);
+		if (compact.length <= 250) return JSON.stringify(val, null, 2);
+		return compact;
 	} catch {
 		return String(val);
 	}

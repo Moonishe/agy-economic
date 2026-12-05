@@ -27,7 +27,7 @@
 ## 3. Lean Coding Discipline (Implementation, Bug-Fix & Refactor)
 
 - **Step 0 & Reuse first**: skip unrequested features/flags (smallest working core); existing helper > stdlib / native platform feature (unless house wrapper exists) > installed dep > new code; mark deliberate limits with `shortcut: <limit>, <when to upgrade>`.
-- **Root-cause minimal diff**: for bug fixes, grep all callers first and fix shared root cause once; preserve all security/validation/symlink/rate/bounds guards (when unsure, keep the guard).
+- **Root-cause minimal diff**: for bug fixes, grep all callers first and fix shared root cause once; preserve all security/validation/symlink/rate/bounds guards (when unsure, keep the guard). Never overwrite an existing `>80`-line file wholesale via `write_file(Overwrite=true)` — patch with targeted edits.
 - **Safe multi-edits**: `apply_edits` (`>=2` files) auto-enables `bestEffort: true` via `apply-edits-guard` (which also pre-flight rejects bare single-line targets matching `>=2` times without bounds); copy `3–12` exact lines from the latest read (never bare 1-line targets without `startLine`/`endLine` in `>300`-line files, nor `20–50`-line targets from memory), re-read modified files before re-editing, and use `astRewrite` (dry-run first, then `apply: true`) or `repl_execute` instead of `>15`-hunk `apply_edits` batches.
 - **Test, verify once & footer**: leave 1 sharp test/`assert` on new non-trivial logic (real fixtures; none for trivial edits); fix all errors before re-running via `mcp_agy-turbo_repl_run_quiet` (`10–170s`) or targeted quiet checks; end code replies with a 1–2 line skipped/risk footer.
 

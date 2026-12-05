@@ -266,8 +266,8 @@ async function main() {
 	}
 
 	const maxCtx = getModelContextLimit(usage.model);
-	const warn1 = envInt("CONTEXT_GUARD_WARN_1", Math.round(maxCtx * 0.65), 10000);
-	const warn2 = envInt("CONTEXT_GUARD_WARN_2", Math.round(maxCtx * 0.85), warn1 + 10000);
+	const warn1 = envInt("CONTEXT_GUARD_WARN_1", Math.min(Math.round(maxCtx * 0.65), 160000), 10000);
+	const warn2 = envInt("CONTEXT_GUARD_WARN_2", Math.min(Math.round(maxCtx * 0.85), 280000), warn1 + 10000);
 	const collapseMinCtx = envInt("CONTEXT_GUARD_COLLAPSE_MIN_CTX", 50000, 10000);
 	const collapseMaxPct = envInt("CONTEXT_GUARD_COLLAPSE_MAX_PCT", 30, 1);
 	const kvReminderCtx = envInt("CONTEXT_GUARD_KV_REMINDER_CTX", 80000, 10000);

@@ -155,8 +155,9 @@ function parseTranscript(tPath, mtimeMs, size) {
 					state.totalFresh += fresh;
 					state.totalCached += cachedTok;
 					state.totalOut += out;
+					state.stepCount = (state.stepCount || 0) + 1;
 					state.steps.push({
-						step: Number(obj.step_index) || state.steps.length + 1,
+						step: Number(obj.step_index) || state.stepCount,
 						model,
 						fresh,
 						cached: cachedTok,
@@ -164,6 +165,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 						pct,
 						out,
 					});
+					if (state.steps.length > 200) state.steps.shift();
 				}
 				if (createdMs > 0) state.prevCreatedMs = createdMs;
 			} catch {
@@ -225,7 +227,7 @@ function parseTranscript(tPath, mtimeMs, size) {
 		modelSwitches,
 		lastCompaction,
 		burn,
-		turnCount: steps.length,
+		turnCount: state.stepCount || steps.length,
 		model: latest?.model || "—",
 		health,
 		label,
@@ -467,7 +469,8 @@ const HTML = `<!doctype html>
       spark.innerHTML = (d.recentSteps || []).map(s => {
         const col = s.pct >= 85 ? 'var(--tm-ok)' : s.pct >= 50 ? 'var(--tm-warn)' : 'var(--tm-crit)';
         const h = Math.max(8, Math.round((s.pct / 100) * 48));
-        return '<div class="spk" style="height:' + h + 'px;background:' + col + '" title="Шаг ' + s.step + ': кэш ' + s.pct + '% (' + fmt(s.total) + '), ' + s.model + '"></div>';
+        const safeModel = String(s.model || "").replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+        return '<div class="spk" style="height:' + h + 'px;background:' + col + '" title="Шаг ' + s.step + ': кэш ' + s.pct + '% (' + fmt(s.total) + '), ' + safeModel + '"></div>';
       }).join('');
     } catch {}
   }

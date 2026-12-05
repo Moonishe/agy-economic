@@ -99,6 +99,7 @@ export class McpBridge {
 		const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 		this.configSources = options.configSources ?? [
+			{ path: path.join(home, ".gemini", "antigravity", "mcp_config.json"), source: "antigravity" },
 			{ path: path.join(home, ".gemini", "config", "mcp_config.json"), source: "antigravity" },
 			{ path: path.join(home, ".gemini", "config", "codemode-mcp.json"), source: "user-codemode" },
 			{ path: path.join(pluginRoot, "codemode-mcp.json"), source: "plugin-codemode" },

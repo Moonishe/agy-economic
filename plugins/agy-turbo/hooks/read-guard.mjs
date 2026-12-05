@@ -121,6 +121,47 @@ function countLinesUpTo(filepath, stopAtLines) {
 	}
 }
 
+function isSpillFile(filepath) {
+	const norm = filepath.replace(/\\/g, "/").toLowerCase();
+	if (/\/agy-turbo\/(?:out-[^/]+\.txt|cmd-[^/]+\.log)$/.test(norm)) return true;
+	if (/\/\.system_generated\/steps\/[^/]+\/output\.txt$/.test(norm)) return true;
+	return false;
+}
+
+function computeSpillEndLine(filepath, spillBytes, capLines = 250) {
+	let stat;
+	try {
+		stat = fs.statSync(filepath);
+	} catch {
+		return 0;
+	}
+	if (!stat.isFile() || stat.size <= spillBytes) return 0;
+	let fd;
+	try {
+		fd = fs.openSync(filepath, "r");
+		const buf = Buffer.allocUnsafe(Math.min(spillBytes, 65536));
+		let totalRead = 0;
+		let newlines = 0;
+		while (totalRead < spillBytes) {
+			const toRead = Math.min(buf.length, spillBytes - totalRead);
+			const bytesRead = fs.readSync(fd, buf, 0, toRead, null);
+			if (bytesRead <= 0) break;
+			const view = buf.subarray(0, bytesRead);
+			if (totalRead === 0 && view.subarray(0, Math.min(bytesRead, 4096)).includes(0)) return 0;
+			let idx = -1;
+			while ((idx = view.indexOf(10, idx + 1)) !== -1) newlines += 1;
+			totalRead += bytesRead;
+		}
+		return Math.min(capLines, Math.max(1, newlines));
+	} catch {
+		return 0;
+	} finally {
+		if (fd !== undefined) {
+			try { fs.closeSync(fd); } catch {}
+		}
+	}
+}
+
 function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBytes }) {
 	let stat;
 	try {
@@ -227,7 +268,7 @@ async function main() {
 			const ext = path.extname(base);
 			const isExempt = EXEMPT_BASENAMES.has(base) || EXEMPT_EXTS.has(ext);
 			if (!isExempt) {
-				if (e > 0 && e - s + 1 >= maxRange) {
+				if (e > 0 && e - s + 1 > maxRange) {
 					const cappedWideEnd = Math.min(s + 299, s + maxRange - 1);
 					process.stdout.write(
 						`${JSON.stringify({ decision: "allow", overwrite: { StartLine: s, EndLine: cappedWideEnd } })}\n`,
@@ -253,6 +294,17 @@ async function main() {
 		const triggerLines = envInt("READ_GUARD_TRIGGER_LINES", 310, capLines + 1);
 		const minBytes = envInt("READ_GUARD_MIN_BYTES", 12288, 1024);
 		const denseBytes = envInt("READ_GUARD_DENSE_BYTES", 32768, minBytes);
+		const spillBytes = envInt("READ_GUARD_SPILL_BYTES", 12288, 1024);
+
+		if (isSpillFile(filepath)) {
+			const spillEnd = computeSpillEndLine(filepath, spillBytes, capLines);
+			if (spillEnd > 0) {
+				process.stdout.write(
+					`${JSON.stringify({ decision: "allow", overwrite: { StartLine: 1, EndLine: spillEnd } })}\n`,
+				);
+				return;
+			}
+		}
 
 		const endLine = computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBytes });
 		if (endLine > 0) {

@@ -302,7 +302,7 @@ export class ToolSearchEngine {
 		};
 	}
 
-	formatSearchReport({ query = "", namespace, detail = "signatures", limit = 15 } = {}) {
+	formatSearchReport({ query = "", namespace, detail = "signatures", limit = 6, maxChars = 4500 } = {}) {
 		const matches = this.searchTools(query, { limit, namespace });
 		const servers = this.mcpBridge.listServers();
 
@@ -316,26 +316,38 @@ export class ToolSearchEngine {
 			"",
 		];
 
+		let currentChars = lines.join("\n").length;
 		for (const item of matches) {
 			const info = this.describeTool(item.name);
-			if (detail === "summary") {
-				lines.push(`- ${item.name} [${item.namespace}${item.connected ? "" : ", lazy"}] — ${item.description}`);
+			if (detail === "summary" || currentChars >= maxChars) {
+				const summaryLine = `- ${item.name} [${item.namespace}${item.connected ? "" : ", lazy"}] — ${item.description}`;
+				lines.push(summaryLine);
+				currentChars += summaryLine.length + 1;
 				continue;
 			}
-			lines.push(`### ${item.name} (${item.namespace}${item.connected ? ", ready" : ", lazy-connect"})`);
-			if (item.description) lines.push(item.description);
+			const block = [`### ${item.name} (${item.namespace}${item.connected ? ", ready" : ", lazy-connect"})`];
+			if (item.description) block.push(item.description);
 			if (info?.signature) {
-				lines.push("```ts");
-				lines.push(info.signature);
-				lines.push("```");
+				block.push("```ts");
+				block.push(info.signature);
+				block.push("```");
 			}
 			if (info?.callExample && info.namespace !== "fs" && info.namespace !== "shell") {
-				lines.push(`Call via: \`${info.callExample}\``);
+				block.push(`Call via: \`${info.callExample}\``);
 			}
 			if (detail === "full" && info?.inputSchema) {
-				lines.push(`Schema: ${JSON.stringify(info.inputSchema)}`);
+				block.push(`Schema: ${JSON.stringify(info.inputSchema)}`);
 			}
-			lines.push("");
+			block.push("");
+			const blockText = block.join("\n");
+			if (currentChars + blockText.length > maxChars && lines.length > 2) {
+				const summaryLine = `- ${item.name} [${item.namespace}${item.connected ? "" : ", lazy"}] — ${item.description}`;
+				lines.push(summaryLine);
+				currentChars += summaryLine.length + 1;
+			} else {
+				lines.push(blockText);
+				currentChars += blockText.length + 1;
+			}
 		}
 
 		return lines.join("\n").trim();

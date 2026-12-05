@@ -150,7 +150,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
 						type: "integer",
 						minimum: 1,
 						maximum: 100,
-						description: "Maximum tools to return (default: 15).",
+						description: "Maximum tools to return (default: 6).",
 					},
 				},
 			},
