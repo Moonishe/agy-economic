@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { McpClient, StdioTransport } from "@earendil-works/pi-mcp";
 import { McpBridge } from "../src/mcp-bridge.mjs";
-import { CodeModeRunner } from "../src/sandbox.mjs";
+import { CodeModeRunner, pruneTempOverflowDir } from "../src/sandbox.mjs";
 import { ToolSearchEngine } from "../src/search.mjs";
 import { buildLocalTools, execGlob, execGrep, execRunQuiet, findRgBinary, resetBinaryCaches } from "../src/tools-local.mjs";
 
@@ -1030,6 +1030,28 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		// Compaction must suppress both sharp-drop and generic collapse banners (no false alarm right after /compact)
 		const rCompact = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convCompact, transcriptPath: compactTranscript, initialNumSteps: 21 }), env).stdout);
 		assert.deepEqual(rCompact, {}, "Compaction must not trigger sharp-drop or collapse diagnostics");
+	});
+
+	await test("12. pruneTempOverflowDir removes >24h overflow files while preserving fresh and unrelated files", async () => {
+		const ovDir = path.join(tmpRoot, "overflow-prune");
+		await fsp.mkdir(ovDir, { recursive: true });
+		const staleOut = path.join(ovDir, "out-1000-abc123.txt");
+		const staleCmd = path.join(ovDir, "cmd-1000-def456.log");
+		const freshOut = path.join(ovDir, "out-2000-ghi789.txt");
+		const unrelated = path.join(ovDir, "keep-me.json");
+		await fsp.writeFile(staleOut, "old", "utf8");
+		await fsp.writeFile(staleCmd, "old", "utf8");
+		await fsp.writeFile(freshOut, "fresh", "utf8");
+		await fsp.writeFile(unrelated, "{}", "utf8");
+		const oldTime = new Date(Date.now() - 26 * 60 * 60 * 1000);
+		await fsp.utimes(staleOut, oldTime, oldTime);
+		await fsp.utimes(staleCmd, oldTime, oldTime);
+
+		const res = await pruneTempOverflowDir(ovDir, { maxAgeMs: 24 * 60 * 60 * 1000, maxFiles: 10 });
+		assert.equal(res.pruned, 2);
+		assert.equal(res.remaining, 1);
+		const left = (await fsp.readdir(ovDir)).sort();
+		assert.deepEqual(left, ["keep-me.json", "out-2000-ghi789.txt"]);
 	});
 } finally {
 	await bridge.disconnectAll();

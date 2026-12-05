@@ -42,6 +42,49 @@ function formatValue(val) {
 	}
 }
 
+const OVERFLOW_TTL_MS = 24 * 60 * 60 * 1000;
+const OVERFLOW_MAX_FILES = 200;
+const OVERFLOW_FILE_RX = /^(?:out|cmd)-.+\.(?:txt|log)$/;
+
+export async function pruneTempOverflowDir(
+	dir = path.join(os.tmpdir(), "agy-turbo"),
+	{ maxAgeMs = OVERFLOW_TTL_MS, maxFiles = OVERFLOW_MAX_FILES, now = Date.now() } = {},
+) {
+	let entries;
+	try {
+		entries = await fsp.readdir(dir);
+	} catch {
+		return { pruned: 0, remaining: 0 };
+	}
+	const kept = [];
+	let pruned = 0;
+	for (const name of entries) {
+		if (!OVERFLOW_FILE_RX.test(name)) continue;
+		const fp = path.join(dir, name);
+		try {
+			const st = await fsp.stat(fp);
+			if (!st.isFile()) continue;
+			if (maxAgeMs > 0 && now - st.mtimeMs > maxAgeMs) {
+				await fsp.unlink(fp).catch(() => {});
+				pruned += 1;
+			} else {
+				kept.push({ fp, mtimeMs: st.mtimeMs });
+			}
+		} catch {
+			// Ignore per-file stat errors
+		}
+	}
+	if (maxFiles > 0 && kept.length > maxFiles) {
+		kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
+		const excess = kept.slice(0, kept.length - maxFiles);
+		for (const item of excess) {
+			await fsp.unlink(item.fp).catch(() => {});
+			pruned += 1;
+		}
+	}
+	return { pruned, remaining: Math.max(0, kept.length - Math.max(0, kept.length - maxFiles)) };
+}
+
 async function persistOverflowText(fullText) {
 	const dir = path.join(os.tmpdir(), "agy-turbo");
 	await fsp.mkdir(dir, { recursive: true });

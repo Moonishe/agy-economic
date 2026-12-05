@@ -96,8 +96,9 @@ function countLinesUpTo(filepath, stopAtLines) {
 			}
 			totalBytes += bytesRead;
 			lastByte = buf[bytesRead - 1];
+			const chunkView = buf.subarray(0, bytesRead);
 			let idx = -1;
-			while ((idx = buf.indexOf(10, idx + 1)) !== -1 && idx < bytesRead) {
+			while ((idx = chunkView.indexOf(10, idx + 1)) !== -1) {
 				newlines += 1;
 				if (stopAtLines > 0 && newlines >= stopAtLines) {
 					return { totalLines: newlines, reachedLimit: true };
@@ -153,8 +154,9 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 			}
 			totalBytes += bytesRead;
 			lastByte = buf[bytesRead - 1];
+			const chunkView = buf.subarray(0, bytesRead);
 			let idx = -1;
-			while ((idx = buf.indexOf(10, idx + 1)) !== -1 && idx < bytesRead) {
+			while ((idx = chunkView.indexOf(10, idx + 1)) !== -1) {
 				newlines += 1;
 				if (newlines >= triggerLines) return capLines;
 			}

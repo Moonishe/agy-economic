@@ -9,7 +9,7 @@ import {
 	RootsListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import { McpBridge } from "./mcp-bridge.mjs";
-import { CodeModeRunner } from "./sandbox.mjs";
+import { CodeModeRunner, pruneTempOverflowDir } from "./sandbox.mjs";
 import { ToolSearchEngine } from "./search.mjs";
 import { buildLocalTools, execRunQuiet } from "./tools-local.mjs";
 
@@ -291,4 +291,5 @@ if (process.platform === "win32") {
 process.stdin.on("end", () => void shutdown(0));
 
 const transport = new StdioServerTransport();
+void pruneTempOverflowDir();
 await server.connect(transport);

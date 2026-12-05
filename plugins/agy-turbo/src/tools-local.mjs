@@ -531,17 +531,12 @@ function normalizePositionalOrObject(rawArgs, mapper) {
 }
 
 function sliceUtf8Safe(buf, maxBytes) {
+	if (!(maxBytes > 0)) return { text: "", truncatedBytes: buf.length };
 	if (buf.length <= maxBytes) return { text: buf.toString("utf8"), truncatedBytes: 0 };
 	let end = maxBytes;
-	// Walk back past any UTF-8 continuation bytes (10xxxxxx) so we never split a multibyte char
+	// Walk back past UTF-8 continuation bytes (10xxxxxx); subarray(0, end) already excludes the lead byte at `end`.
 	while (end > 0 && (buf[end] & 0xc0) === 0x80) end -= 1;
-	// If we landed on a multibyte lead byte whose sequence would exceed maxBytes, drop it too
-	if (end > 0 && buf[end] >= 0xc0) {
-		const lead = buf[end];
-		const seqLen = (lead & 0xf8) === 0xf0 ? 4 : (lead & 0xf0) === 0xe0 ? 3 : 2;
-		if (end + seqLen > maxBytes) end -= 1;
-	}
-	return { text: buf.subarray(0, Math.max(0, end)).toString("utf8"), truncatedBytes: buf.length - Math.max(0, end) };
+	return { text: buf.subarray(0, end).toString("utf8"), truncatedBytes: buf.length - end };
 }
 
 async function execRead(cwd, input) {
@@ -602,13 +597,19 @@ async function execEdit(cwd, input) {
 	const original = await fsp.readFile(fullPath, "utf8");
 	const linesBefore = original.split(/\r?\n/).length;
 
+	let needle = oldText;
+	let replacement = newText;
+	if (!original.includes(oldText) && oldText.includes("\n") && original.includes("\r\n")) {
+		needle = oldText.replace(/\r?\n/g, "\r\n");
+		replacement = newText.replace(/\r?\n/g, "\r\n");
+	}
 	let count = 0;
 	let searchIdx = 0;
 	while (true) {
-		const hit = original.indexOf(oldText, searchIdx);
+		const hit = original.indexOf(needle, searchIdx);
 		if (hit === -1) break;
 		count += 1;
-		searchIdx = hit + oldText.length;
+		searchIdx = hit + needle.length;
 		if (count > 1 && !replaceAll) break;
 	}
 
@@ -619,7 +620,7 @@ async function execEdit(cwd, input) {
 		throw new Error(`oldText matched multiple times in ${fullPath}; pass replaceAll: true or provide more context`);
 	}
 
-	const updated = replaceAll ? original.split(oldText).join(newText) : original.replace(oldText, newText);
+	const updated = replaceAll ? original.split(needle).join(replacement) : original.replace(needle, () => replacement);
 	const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 	await fsp.writeFile(tmpPath, updated, "utf8");
 	try {
@@ -1051,8 +1052,16 @@ function truncateDeepStrings(val, maxStr = 180, depth = 0) {
 
 const ERROR_LINE_RX = /\b(?:error|exception|traceback|fatal|fail(?:ed|ure)?|panic|err!|syntaxerror|typeerror|referenceerror)\b/i;
 
+const DISTILL_WRAPPER_KEYS = new Set(["data", "sampleSize", "maxErrors"]);
+
 function execDistill(inputObj) {
-	let target = inputObj?.data !== undefined ? inputObj.data : inputObj;
+	const isWrapper =
+		inputObj !== null &&
+		typeof inputObj === "object" &&
+		!Array.isArray(inputObj) &&
+		inputObj.data !== undefined &&
+		Object.keys(inputObj).every((k) => DISTILL_WRAPPER_KEYS.has(k));
+	let target = isWrapper ? inputObj.data : inputObj;
 	const sampleSize = Math.max(1, Math.min(Number(inputObj?.sampleSize) || 3, 10));
 	const maxErrors = Math.max(1, Math.min(Number(inputObj?.maxErrors) || 50, 200));
 
