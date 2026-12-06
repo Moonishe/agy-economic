@@ -240,12 +240,12 @@ async function main() {
 			return;
 		}
 		const payload = JSON.parse(raw);
-		const tc = payload?.toolCall;
-		if (!tc || typeof tc !== "object" || tc.name !== "read_file") {
+		const toolName = payload?.toolCall?.name || payload?.tool_name || "";
+		if (toolName !== "read_file") {
 			process.stdout.write(ALLOW_JSON);
 			return;
 		}
-		const args = tc.args;
+		const args = payload?.toolCall?.args || payload?.tool_input;
 		if (!args || typeof args !== "object" || Array.isArray(args)) {
 			process.stdout.write(ALLOW_JSON);
 			return;

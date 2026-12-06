@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 const DEFAULT_READ_MAX_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT_BYTES = 1024 * 1024;
@@ -339,35 +340,261 @@ function killChildTree(child) {
 	return Promise.resolve();
 }
 
-function capBufferOutput(buf) {
-	if (buf.length <= MAX_SHELL_OUTPUT_BYTES) {
-		return { text: buf.toString("utf8"), truncated: false };
+function createStreamCollector(kind, { onChunk, pauseSource, resumeSource } = {}) {
+	if (typeof onChunk === "function") {
+		return {
+			totalBytes: 0,
+			truncated: false,
+			push(chunk) {
+				const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+				this.totalBytes += buf.length;
+				onChunk(buf);
+			},
+			async finalize() {},
+			getPreview() {
+				return { text: "", truncated: false, totalBytes: this.totalBytes, memBuf: Buffer.alloc(0), spoolPath: null };
+			},
+			async cleanup() {},
+		};
 	}
-	const head = buf.subarray(0, HALF_SHELL_OUTPUT_BYTES).toString("utf8");
-	const tail = buf.subarray(buf.length - HALF_SHELL_OUTPUT_BYTES).toString("utf8");
-	const omitted = buf.length - MAX_SHELL_OUTPUT_BYTES;
+
+	let memChunks = [];
+	let memBytes = 0;
+	let totalBytes = 0;
+	let overflowed = false;
+	let headBuf = null;
+	let tailBuf = Buffer.alloc(0);
+	let spoolPath = null;
+	let spoolStream = null;
+	let spoolFailed = false;
+	let drainWaiting = false;
+
+	const openSpool = () => {
+		try {
+			const logDir = path.join(os.tmpdir(), "agy-turbo");
+			fs.mkdirSync(logDir, { recursive: true });
+			spoolPath = path.join(
+				logDir,
+				`spool-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}-${kind}.tmp`,
+			);
+			spoolStream = fs.createWriteStream(spoolPath);
+			spoolStream.on("error", () => {
+				spoolFailed = true;
+				if (drainWaiting) {
+					drainWaiting = false;
+					resumeSource?.();
+				}
+			});
+		} catch {
+			spoolFailed = true;
+			spoolPath = null;
+			spoolStream = null;
+		}
+	};
+
+	const writeToSpool = (buf) => {
+		if (!spoolStream || spoolFailed || buf.length === 0) return;
+		try {
+			const ok = spoolStream.write(buf);
+			if (!ok && !drainWaiting) {
+				drainWaiting = true;
+				pauseSource?.();
+				spoolStream.once("drain", () => {
+					drainWaiting = false;
+					resumeSource?.();
+				});
+			}
+		} catch {
+			spoolFailed = true;
+		}
+	};
+
+	const updateTail = (buf) => {
+		if (buf.length >= HALF_SHELL_OUTPUT_BYTES) {
+			tailBuf = Buffer.from(buf.subarray(buf.length - HALF_SHELL_OUTPUT_BYTES));
+			return;
+		}
+		const combinedLen = tailBuf.length + buf.length;
+		if (combinedLen <= HALF_SHELL_OUTPUT_BYTES) {
+			tailBuf = Buffer.concat([tailBuf, buf], combinedLen);
+		} else {
+			const drop = combinedLen - HALF_SHELL_OUTPUT_BYTES;
+			tailBuf = Buffer.concat([tailBuf.subarray(drop), buf], HALF_SHELL_OUTPUT_BYTES);
+		}
+	};
+
 	return {
-		text: `${head}\n... [truncated ${omitted} bytes] ...\n${tail}`,
-		truncated: true,
+		get totalBytes() {
+			return totalBytes;
+		},
+		get truncated() {
+			return overflowed;
+		},
+		push(chunk) {
+			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+			if (buf.length === 0) return;
+			totalBytes += buf.length;
+			if (!overflowed) {
+				if (memBytes + buf.length <= MAX_SHELL_OUTPUT_BYTES) {
+					memChunks.push(buf);
+					memBytes += buf.length;
+					return;
+				}
+				overflowed = true;
+				const combined = Buffer.concat([...memChunks, buf], memBytes + buf.length);
+				headBuf = Buffer.from(combined.subarray(0, HALF_SHELL_OUTPUT_BYTES));
+				tailBuf = Buffer.from(combined.subarray(Math.max(0, combined.length - HALF_SHELL_OUTPUT_BYTES)));
+				openSpool();
+				writeToSpool(combined);
+				memChunks = null;
+				memBytes = 0;
+				return;
+			}
+			updateTail(buf);
+			writeToSpool(buf);
+		},
+		async finalize() {
+			if (!spoolStream) return;
+			await new Promise((resolve) => {
+				let done = false;
+				const finish = () => {
+					if (!done) {
+						done = true;
+						resolve();
+					}
+				};
+				if (spoolStream.writableFinished || spoolStream.destroyed || spoolFailed) {
+					finish();
+					return;
+				}
+				spoolStream.once("finish", finish);
+				spoolStream.once("close", finish);
+				spoolStream.once("error", finish);
+				try {
+					spoolStream.end();
+				} catch {
+					finish();
+				}
+			});
+		},
+		getPreview() {
+			if (!overflowed) {
+				const full = memChunks && memChunks.length > 0 ? Buffer.concat(memChunks, memBytes) : Buffer.alloc(0);
+				return { text: full.toString("utf8"), truncated: false, totalBytes, memBuf: full, spoolPath: null };
+			}
+			const omitted = totalBytes - MAX_SHELL_OUTPUT_BYTES;
+			const headText = sliceUtf8Safe(headBuf, HALF_SHELL_OUTPUT_BYTES).text;
+			let tailStart = 0;
+			while (tailStart < tailBuf.length && (tailBuf[tailStart] & 0xc0) === 0x80) tailStart += 1;
+			const tailText = tailBuf.subarray(tailStart).toString("utf8");
+			return {
+				text: `${headText}\n... [truncated ${omitted} bytes] ...\n${tailText}`,
+				truncated: true,
+				totalBytes,
+				memBuf: null,
+				spoolPath: spoolFailed ? null : spoolPath,
+			};
+		},
+		async cleanup() {
+			if (spoolPath) {
+				const p = spoolPath;
+				spoolPath = null;
+				await fsp.unlink(p).catch(() => {});
+			}
+		},
 	};
 }
 
-async function persistOverflowLog(stdoutBuf, stderrBuf) {
+function pipeFileIntoStream(srcPath, destStream) {
+	return new Promise((resolve, reject) => {
+		const rs = fs.createReadStream(srcPath);
+		rs.on("error", reject);
+		rs.on("end", resolve);
+		rs.pipe(destStream, { end: false });
+	});
+}
+
+async function persistOverflowLogFromCollectors(stdoutPreview, stderrPreview) {
 	const logDir = path.join(os.tmpdir(), "agy-turbo");
 	await fsp.mkdir(logDir, { recursive: true });
 	const logPath = path.join(
 		logDir,
 		`cmd-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.log`,
 	);
-	const parts = [stdoutBuf];
-	if (stderrBuf.length > 0) {
-		parts.push(Buffer.from("\n--- STDERR ---\n", "utf8"), stderrBuf);
+	const ws = fs.createWriteStream(logPath);
+	let wsErr = null;
+	ws.on("error", (err) => {
+		wsErr = err;
+	});
+	const writeBuf = (buf) =>
+		new Promise((resolve, reject) => {
+			if (wsErr) {
+				reject(wsErr);
+				return;
+			}
+			if (!buf || buf.length === 0) {
+				resolve();
+				return;
+			}
+			if (ws.write(buf)) {
+				resolve();
+			} else {
+				const onDrain = () => {
+					ws.off("error", onErr);
+					resolve();
+				};
+				const onErr = (e) => {
+					ws.off("drain", onDrain);
+					reject(e);
+				};
+				ws.once("drain", onDrain);
+				ws.once("error", onErr);
+			}
+		});
+	try {
+		if (stdoutPreview.spoolPath) {
+			await pipeFileIntoStream(stdoutPreview.spoolPath, ws);
+		} else if (stdoutPreview.memBuf?.length > 0) {
+			await writeBuf(stdoutPreview.memBuf);
+		}
+		if (stderrPreview.totalBytes > 0) {
+			await writeBuf(Buffer.from("\n--- STDERR ---\n", "utf8"));
+			if (stderrPreview.spoolPath) {
+				await pipeFileIntoStream(stderrPreview.spoolPath, ws);
+			} else if (stderrPreview.memBuf?.length > 0) {
+				await writeBuf(stderrPreview.memBuf);
+			}
+		}
+		await new Promise((resolve, reject) => {
+			if (wsErr) {
+				reject(wsErr);
+				return;
+			}
+			const onFinish = () => {
+				ws.off("error", onErr);
+				resolve();
+			};
+			const onErr = (e) => {
+				ws.off("finish", onFinish);
+				reject(e);
+			};
+			ws.once("finish", onFinish);
+			ws.once("error", onErr);
+			ws.end();
+		});
+		return logPath;
+	} catch (err) {
+		ws.destroy();
+		await fsp.unlink(logPath).catch(() => {});
+		throw err;
 	}
-	await fsp.writeFile(logPath, Buffer.concat(parts));
-	return logPath;
 }
 
-function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal, stdin, partialOnTimeout = false }) {
+function runSpawnedProcess(
+	executable,
+	spawnArgs,
+	{ cwd, env, timeoutMs, signal, stdin, partialOnTimeout = false, onStdoutChunk } = {},
+) {
 	const startedAt = Date.now();
 	return new Promise((resolve, reject) => {
 		if (signal?.aborted) {
@@ -387,13 +614,15 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			child.stdin?.end(stdin, typeof stdin === "string" ? "utf8" : undefined);
 		}
 
-		const MAX_STREAM_CAPTURE_BYTES = 16 * 1024 * 1024;
-		const stdoutChunks = [];
-		const stderrChunks = [];
-		let stdoutBytes = 0;
-		let stderrBytes = 0;
-		let stdoutCapped = false;
-		let stderrCapped = false;
+		const stdoutCol = createStreamCollector("out", {
+			onChunk: onStdoutChunk,
+			pauseSource: () => child.stdout?.pause(),
+			resumeSource: () => child.stdout?.resume(),
+		});
+		const stderrCol = createStreamCollector("err", {
+			pauseSource: () => child.stderr?.pause(),
+			resumeSource: () => child.stderr?.resume(),
+		});
 		let settled = false;
 		let timedOut = false;
 		let aborted = false;
@@ -405,33 +634,43 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			signal?.removeEventListener("abort", onAbort);
 		};
 
+		const cleanupSpools = async () => {
+			await Promise.all([stdoutCol.finalize(), stderrCol.finalize()]);
+			await Promise.all([stdoutCol.cleanup(), stderrCol.cleanup()]);
+		};
+
 		const settleOutput = async (code, isTimeout = false) => {
 			if (settled) return;
 			settled = true;
 			cleanupTimers();
 			if (aborted) {
+				await cleanupSpools();
 				reject(new Error("Command aborted"));
 				return;
 			}
-			const stdoutBuf = Buffer.concat(stdoutChunks);
-			const stderrBuf = Buffer.concat(stderrChunks);
+			await Promise.all([stdoutCol.finalize(), stderrCol.finalize()]);
 			if (isTimeout && !partialOnTimeout) {
+				await Promise.all([stdoutCol.cleanup(), stderrCol.cleanup()]);
 				reject(new Error(`Command timed out after ${timeoutMs}ms`));
 				return;
 			}
-			const out = capBufferOutput(stdoutBuf);
-			const err = capBufferOutput(stderrBuf);
+			const out = stdoutCol.getPreview();
+			const err = stderrCol.getPreview();
 			const truncated = out.truncated || err.truncated;
 			const shouldPersist =
 				truncated ||
-				(partialOnTimeout && (isTimeout || (typeof code === "number" && code !== 0 && (stdoutBuf.length > 0 || stderrBuf.length > 0))));
+				(partialOnTimeout && (isTimeout || (typeof code === "number" && code !== 0 && (out.totalBytes > 0 || err.totalBytes > 0))));
 			let fullOutputPath;
-			if (shouldPersist) {
-				try {
-					fullOutputPath = await persistOverflowLog(stdoutBuf, stderrBuf);
-				} catch {
-					// Best-effort log save
+			try {
+				if (shouldPersist) {
+					try {
+						fullOutputPath = await persistOverflowLogFromCollectors(out, err);
+					} catch {
+						// Best-effort log save
+					}
 				}
+			} finally {
+				await Promise.all([stdoutCol.cleanup(), stderrCol.cleanup()]);
 			}
 			resolve({
 				stdout: out.text,
@@ -448,7 +687,7 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			if (settled) return;
 			settled = true;
 			cleanupTimers();
-			reject(err);
+			void cleanupSpools().finally(() => reject(err));
 		};
 
 		const onAbort = () => {
@@ -493,28 +732,11 @@ function runSpawnedProcess(executable, spawnArgs, { cwd, env, timeoutMs, signal,
 			onAbort();
 		}
 
-		const pushCapped = (chunks, currentBytes, cappedFlag, chunk) => {
-			if (cappedFlag) return { bytes: currentBytes, capped: true };
-			const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-			const remaining = MAX_STREAM_CAPTURE_BYTES - currentBytes;
-			if (remaining <= 0) return { bytes: currentBytes, capped: true };
-			if (buf.length <= remaining) {
-				chunks.push(buf);
-				return { bytes: currentBytes + buf.length, capped: false };
-			}
-			chunks.push(buf.subarray(0, remaining));
-			return { bytes: currentBytes + remaining, capped: true };
-		};
-
 		child.stdout?.on("data", (chunk) => {
-			const res = pushCapped(stdoutChunks, stdoutBytes, stdoutCapped, chunk);
-			stdoutBytes = res.bytes;
-			stdoutCapped = res.capped;
+			stdoutCol.push(chunk);
 		});
 		child.stderr?.on("data", (chunk) => {
-			const res = pushCapped(stderrChunks, stderrBytes, stderrCapped, chunk);
-			stderrBytes = res.bytes;
-			stderrCapped = res.capped;
+			stderrCol.push(chunk);
 		});
 
 		child.on("error", (err) => {
@@ -577,23 +799,168 @@ async function execRead(cwd, input) {
 		lineNumbers = false,
 	} = input;
 	const fullPath = resolvePath(cwd, targetPath);
-	const raw = await fsp.readFile(fullPath);
+	const fh = await fsp.open(fullPath, "r");
+	try {
+		const st = await fh.stat();
+		const fileSize = st.size;
 
-	if (startLine !== undefined || endLine !== undefined || lineNumbers) {
-		const lines = raw.toString("utf8").replace(/\r\n/g, "\n").split("\n");
+		if (startLine === undefined && endLine === undefined && !lineNumbers) {
+			if (!(maxBytes > 0)) {
+				return fileSize > 0 ? `\n... [truncated ${fileSize} bytes]` : "";
+			}
+			if (fileSize === 0) return "";
+			const readLen = Math.min(fileSize, maxBytes + 4);
+			const buf = Buffer.allocUnsafe(readLen);
+			let pos = 0;
+			while (pos < readLen) {
+				const { bytesRead } = await fh.read(buf, pos, readLen - pos, pos);
+				if (bytesRead <= 0) break;
+				pos += bytesRead;
+			}
+			const slice = buf.subarray(0, pos);
+			const { text, truncatedBytes } = sliceUtf8Safe(slice, maxBytes);
+			const keptBytes = slice.length - truncatedBytes;
+			const omitted = Math.max(0, fileSize - keptBytes);
+			return omitted > 0 ? `${text}\n... [truncated ${omitted} bytes]` : text;
+		}
+
+		if (!(maxBytes > 0)) {
+			return fileSize > 0 ? `\n... [truncated ${fileSize} bytes]` : "";
+		}
+		if (fileSize === 0) {
+			const startIdx = Math.max(0, (Number(startLine) || 1) - 1);
+			const endIdx = endLine !== undefined ? Number(endLine) : Infinity;
+			if (startIdx === 0 && endIdx > 0 && lineNumbers) {
+				const { text, truncatedBytes } = sliceUtf8Safe(Buffer.from("L1: ", "utf8"), maxBytes);
+				return truncatedBytes > 0 ? `${text}\n... [truncated ${truncatedBytes} bytes]` : text;
+			}
+			return "";
+		}
+
 		const startIdx = Math.max(0, (Number(startLine) || 1) - 1);
-		const endIdx = endLine !== undefined ? Number(endLine) : lines.length;
-		const sliceArr = lines.slice(startIdx, endIdx);
-		const sliced = lineNumbers
-			? sliceArr.map((l, i) => `L${startIdx + i + 1}: ${l}`).join("\n")
-			: sliceArr.join("\n");
-		const buf = Buffer.from(sliced, "utf8");
-		const { text, truncatedBytes } = sliceUtf8Safe(buf, maxBytes);
-		return truncatedBytes > 0 ? `${text}\n... [truncated ${truncatedBytes} bytes]` : text;
-	}
+		const endIdx = endLine !== undefined ? Number(endLine) : Infinity;
+		const CHUNK_SIZE = 64 * 1024;
+		const chunkBuf = Buffer.allocUnsafe(CHUNK_SIZE);
+		const decoder = new StringDecoder("utf8");
 
-	const { text, truncatedBytes } = sliceUtf8Safe(raw, maxBytes);
-	return truncatedBytes > 0 ? `${text}\n... [truncated ${truncatedBytes} bytes]` : text;
+		let filePos = 0;
+		let lineIdx = 0;
+		let pendingCR = false;
+		let atLineStart = true;
+		let firstSelected = true;
+		const outChunks = [];
+		let outBytes = 0;
+		const budgetCap = maxBytes + 4;
+		let hitBudget = false;
+		let doneRange = false;
+
+		const pushOut = (str) => {
+			if (!str) return;
+			const b = Buffer.from(str, "utf8");
+			const remaining = budgetCap - outBytes;
+			if (b.length <= remaining) {
+				outChunks.push(b);
+				outBytes += b.length;
+			} else {
+				if (remaining > 0) {
+					outChunks.push(b.subarray(0, remaining));
+					outBytes += remaining;
+				}
+				hitBudget = true;
+			}
+			if (outBytes > maxBytes) hitBudget = true;
+		};
+
+		const processText = (str) => {
+			let i = 0;
+			const len = str.length;
+			while (i < len) {
+				const nl = str.indexOf("\n", i);
+				const segEnd = nl === -1 ? len : nl;
+				if (lineIdx >= startIdx && lineIdx < endIdx) {
+					if (atLineStart) {
+						const prefix = `${firstSelected ? "" : "\n"}${lineNumbers ? `L${lineIdx + 1}: ` : ""}`;
+						firstSelected = false;
+						atLineStart = false;
+						pushOut(prefix);
+						if (hitBudget) return;
+					}
+					if (segEnd > i) {
+						pushOut(str.slice(i, segEnd));
+						if (hitBudget) return;
+					}
+				}
+				if (nl === -1) break;
+				lineIdx += 1;
+				atLineStart = true;
+				if (lineIdx >= endIdx) {
+					doneRange = true;
+					return;
+				}
+				i = nl + 1;
+			}
+		};
+
+		while (filePos < fileSize && !hitBudget && !doneRange) {
+			const want = Math.min(CHUNK_SIZE, fileSize - filePos);
+			const { bytesRead } = await fh.read(chunkBuf, 0, want, filePos);
+			if (bytesRead <= 0) break;
+			filePos += bytesRead;
+			let text = decoder.write(chunkBuf.subarray(0, bytesRead));
+			if (pendingCR) {
+				pendingCR = false;
+				if (text.startsWith("\n")) {
+					text = text.slice(1);
+					processText("\n");
+					if (hitBudget || doneRange) break;
+				} else {
+					processText("\r");
+					if (hitBudget || doneRange) break;
+				}
+			}
+			if (text.endsWith("\r")) {
+				pendingCR = true;
+				text = text.slice(0, -1);
+			}
+			if (text.length > 0) {
+				processText(text.replace(/\r\n/g, "\n"));
+			}
+		}
+
+		if (!hitBudget && !doneRange) {
+			let tail = decoder.end();
+			if (pendingCR) {
+				pendingCR = false;
+				if (tail.startsWith("\n")) {
+					tail = tail.slice(1);
+					processText("\n");
+				} else {
+					processText("\r");
+				}
+			}
+			if (!hitBudget && !doneRange && tail.length > 0) {
+				processText(tail.replace(/\r\n/g, "\n"));
+			}
+			// Match split("\n") behavior for a trailing newline at EOF when endLine was not reached
+			if (!hitBudget && !doneRange && atLineStart && lineIdx >= startIdx && lineIdx < endIdx) {
+				const prefix = `${firstSelected ? "" : "\n"}${lineNumbers ? `L${lineIdx + 1}: ` : ""}`;
+				firstSelected = false;
+				atLineStart = false;
+				pushOut(prefix);
+			}
+		}
+
+		const outBuf = outChunks.length > 0 ? Buffer.concat(outChunks, outBytes) : Buffer.alloc(0);
+		if (hitBudget || outBuf.length > maxBytes) {
+			const { text, truncatedBytes } = sliceUtf8Safe(outBuf, maxBytes);
+			const unreadBytes = Math.max(0, fileSize - filePos);
+			const omitted = Math.max(1, truncatedBytes + unreadBytes);
+			return `${text}\n... [truncated ${omitted} bytes]`;
+		}
+		return outBuf.toString("utf8");
+	} finally {
+		await fh.close();
+	}
 }
 
 async function execReadJson(cwd, input) {
@@ -604,14 +971,45 @@ async function execReadJson(cwd, input) {
 
 async function execWrite(cwd, input) {
 	const fullPath = resolvePath(cwd, input.path);
-	const contentStr = typeof input.content === "string" ? input.content : JSON.stringify(input.content, null, 2);
-	await fsp.mkdir(path.dirname(fullPath), { recursive: true });
-	if (input.append) {
-		await fsp.appendFile(fullPath, contentStr, "utf8");
-	} else {
-		await fsp.writeFile(fullPath, contentStr, "utf8");
+	if (input.content === undefined) {
+		throw new Error("write requires content");
 	}
-	return { path: fullPath, bytes: Buffer.byteLength(contentStr, "utf8") };
+	const contentStr = typeof input.content === "string" ? input.content : JSON.stringify(input.content, null, 2);
+	if (typeof contentStr !== "string") {
+		throw new Error("write content is not serializable to string/JSON");
+	}
+	return withEditFileLock(fullPath, async () => {
+		await fsp.mkdir(path.dirname(fullPath), { recursive: true });
+		if (input.append) {
+			await fsp.appendFile(fullPath, contentStr, "utf8");
+		} else {
+			await fsp.writeFile(fullPath, contentStr, "utf8");
+		}
+		return { path: fullPath, bytes: Buffer.byteLength(contentStr, "utf8") };
+	});
+}
+
+const editFileLocks = new Map();
+
+async function withEditFileLock(fullPath, fn) {
+	const canonical = await fsp.realpath(fullPath).catch(() => fullPath);
+	const lockKey = normalizeCandidateKey(canonical);
+	const prev = editFileLocks.get(lockKey) || Promise.resolve();
+	let release;
+	const gate = new Promise((resolve) => {
+		release = resolve;
+	});
+	const tail = prev.then(() => gate);
+	editFileLocks.set(lockKey, tail);
+	await prev;
+	try {
+		return await fn();
+	} finally {
+		release();
+		if (editFileLocks.get(lockKey) === tail) {
+			editFileLocks.delete(lockKey);
+		}
+	}
 }
 
 async function execEdit(cwd, input) {
@@ -623,56 +1021,72 @@ async function execEdit(cwd, input) {
 		throw new Error("edit requires a newText string");
 	}
 	const fullPath = resolvePath(cwd, targetPath);
-	const original = await fsp.readFile(fullPath, "utf8");
-	const linesBefore = original.split(/\r?\n/).length;
+	return withEditFileLock(fullPath, async () => {
+		const original = await fsp.readFile(fullPath, "utf8");
+		const linesBefore = original.split(/\r?\n/).length;
 
-	let needle = oldText;
-	let replacement = newText;
-	if (!original.includes(oldText) && oldText.includes("\n") && original.includes("\r\n")) {
-		needle = oldText.replace(/\r?\n/g, "\r\n");
-		replacement = newText.replace(/\r?\n/g, "\r\n");
-	}
-	let count = 0;
-	let searchIdx = 0;
-	while (true) {
-		const hit = original.indexOf(needle, searchIdx);
-		if (hit === -1) break;
-		count += 1;
-		searchIdx = hit + needle.length;
-		if (count > 1 && !replaceAll) break;
-	}
-
-	if (count === 0) {
-		throw new Error(`oldText not found in ${fullPath}`);
-	}
-	if (count > 1 && !replaceAll) {
-		throw new Error(`oldText matched multiple times in ${fullPath}; pass replaceAll: true or provide more context`);
-	}
-
-	const updated = replaceAll ? original.split(needle).join(replacement) : original.replace(needle, () => replacement);
-	const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-	await fsp.writeFile(tmpPath, updated, "utf8");
-	try {
-		await fsp.rename(tmpPath, fullPath);
-	} catch (err) {
-		if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EXDEV") {
-			try {
-				await fsp.writeFile(fullPath, updated, "utf8");
-			} finally {
-				await fsp.unlink(tmpPath).catch(() => {});
-			}
-		} else {
-			await fsp.unlink(tmpPath).catch(() => {});
-			throw err;
+		let needle = oldText;
+		if (!original.includes(oldText) && oldText.includes("\n") && original.includes("\r\n")) {
+			needle = oldText.replace(/\r?\n/g, "\r\n");
 		}
-	}
+		const fileEol = original.includes("\r\n") ? "\r\n" : "\n";
+		const replacement = newText.includes("\n")
+			? newText.replace(/\r\n/g, "\n").replace(/\n/g, fileEol)
+			: newText;
 
-	return {
-		path: fullPath,
-		replacements: count,
-		linesBefore,
-		linesAfter: updated.split(/\r?\n/).length,
-	};
+		let count = 0;
+		let searchIdx = 0;
+		while (true) {
+			const hit = original.indexOf(needle, searchIdx);
+			if (hit === -1) break;
+			count += 1;
+			searchIdx = hit + needle.length;
+			if (count > 1 && !replaceAll) break;
+		}
+
+		if (count === 0) {
+			throw new Error(`oldText not found in ${fullPath}`);
+		}
+		if (count > 1 && !replaceAll) {
+			throw new Error(`oldText matched multiple times in ${fullPath}; pass replaceAll: true or provide more context`);
+		}
+
+		const origStat = await fsp.stat(fullPath).catch(() => null);
+		const updated = replaceAll ? original.split(needle).join(replacement) : original.replace(needle, () => replacement);
+		const tmpPath = `${fullPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+		try {
+			await fsp.writeFile(tmpPath, updated, "utf8");
+			if (origStat) {
+				await fsp.chmod(tmpPath, origStat.mode).catch(() => {});
+			}
+		} catch (writeTmpErr) {
+			await fsp.unlink(tmpPath).catch(() => {});
+			throw writeTmpErr;
+		}
+		try {
+			await fsp.rename(tmpPath, fullPath);
+		} catch (err) {
+			if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EXDEV") {
+				try {
+					await fsp.writeFile(fullPath, updated, "utf8");
+				} catch (fallbackErr) {
+					fallbackErr.recoveryPath = tmpPath;
+					throw fallbackErr;
+				}
+				await fsp.unlink(tmpPath).catch(() => {});
+			} else {
+				await fsp.unlink(tmpPath).catch(() => {});
+				throw err;
+			}
+		}
+
+		return {
+			path: fullPath,
+			replacements: count,
+			linesBefore,
+			linesAfter: updated.split(/\r?\n/).length,
+		};
+	});
 }
 
 async function execLs(cwd, input) {
@@ -719,6 +1133,7 @@ async function runRgWithFallback(args, opts) {
 			return null;
 		}
 		cachedRgPath = fallbackRg;
+		opts?.onRetry?.();
 		try {
 			return await runSpawnedProcess(fallbackRg, args, opts);
 		} catch (retryErr) {
@@ -824,92 +1239,148 @@ export async function execGrep(defaultCwd, input, signal) {
 	if (globPattern) rgArgs.push("--glob", globPattern);
 	rgArgs.push("--", pattern, rgTarget);
 
+	let decoder = new StringDecoder("utf8");
+	let lineRemainder = "";
+	let filesOnlyList = [];
+	let rgMatches = [];
+	let rgFilesSet = new Set();
+	let rgTotalMatches = 0;
+	let recentByFile = new Map();
+	let openMatchesByFile = new Map();
+
+	const resetRgState = () => {
+		decoder = new StringDecoder("utf8");
+		lineRemainder = "";
+		filesOnlyList = [];
+		rgMatches = [];
+		rgFilesSet = new Set();
+		rgTotalMatches = 0;
+		recentByFile = new Map();
+		openMatchesByFile = new Map();
+	};
+
+	const processRgLine = (rawLine) => {
+		const trimmed = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+		if (!trimmed) return;
+		if (filesOnly) {
+			filesOnlyList.push(formatFile(trimmed));
+			return;
+		}
+		let ev;
+		try {
+			ev = JSON.parse(trimmed);
+		} catch {
+			return;
+		}
+		const evType = ev?.type;
+		if (evType === "end" || evType === "begin") {
+			const fp = ev?.data?.path?.text;
+			if (fp) {
+				const f = formatFile(fp);
+				recentByFile.delete(f);
+				openMatchesByFile.delete(f);
+			}
+			return;
+		}
+		if (evType !== "match" && evType !== "context") return;
+		const fp = ev?.data?.path?.text;
+		const lineNum = Number(ev?.data?.line_number) || 0;
+		const lineText = String(ev?.data?.lines?.text ?? "").replace(/\r?\n$/, "");
+		if (!fp || !lineNum) return;
+		const file = formatFile(fp);
+		const formattedLine = `${lineNum}: ${lineText}`;
+
+		if (contextLines > 0) {
+			const open = openMatchesByFile.get(file);
+			if (open && open.length > 0) {
+				let keepFrom = 0;
+				for (let i = 0; i < open.length; i++) {
+					const m = open[i];
+					if (lineNum > m.line && lineNum <= m.line + contextLines) {
+						m.after.push(formattedLine);
+					}
+					if (lineNum >= m.line + contextLines && i === keepFrom) {
+						keepFrom = i + 1;
+					}
+				}
+				if (keepFrom > 0) open.splice(0, keepFrom);
+			}
+		}
+
+		if (evType === "match") {
+			rgTotalMatches += 1;
+			rgFilesSet.add(file);
+			if (rgMatches.length < limit) {
+				const entry = { file, line: lineNum, text: lineText };
+				if (contextLines > 0) {
+					const recent = recentByFile.get(file) || [];
+					entry.before = recent
+						.filter((r) => r.line < lineNum && r.line >= lineNum - contextLines)
+						.map((r) => r.text);
+					entry.after = [];
+					let open = openMatchesByFile.get(file);
+					if (!open) {
+						open = [];
+						openMatchesByFile.set(file, open);
+					}
+					open.push(entry);
+				}
+				rgMatches.push(entry);
+			}
+		}
+
+		if (contextLines > 0) {
+			let recent = recentByFile.get(file);
+			if (!recent) {
+				recent = [];
+				recentByFile.set(file, recent);
+			}
+			recent.push({ line: lineNum, text: formattedLine });
+			const minKeep = lineNum - contextLines;
+			while (recent.length > 0 && recent[0].line < minKeep) {
+				recent.shift();
+			}
+		}
+	};
+
+	const onStdoutChunk = (chunk) => {
+		const text = lineRemainder + decoder.write(chunk);
+		let start = 0;
+		while (true) {
+			const nl = text.indexOf("\n", start);
+			if (nl === -1) break;
+			processRgLine(text.slice(start, nl));
+			start = nl + 1;
+		}
+		lineRemainder = text.slice(start);
+	};
+
 	const res = await runRgWithFallback(rgArgs, {
 		cwd: targetDir,
 		env: process.env,
 		timeoutMs: 30_000,
 		signal,
+		onStdoutChunk,
+		onRetry: resetRgState,
 	});
 	if (res) {
+		const tail = lineRemainder + decoder.end();
+		if (tail) {
+			for (const part of tail.split("\n")) {
+				processRgLine(part);
+			}
+		}
 		if (res.exitCode !== 0 && res.exitCode !== 1) {
 			throw new Error(res.stderr.trim() || `rg failed with exit ${res.exitCode}`);
 		}
-		const lines = res.stdout
-			.replace(/\r\n/g, "\n")
-			.split("\n")
-			.filter(Boolean);
-
 		if (filesOnly) {
-			return lines.map(formatFile).slice(0, limit);
-		}
-
-		const matches = [];
-		const filesSet = new Set();
-		let totalMatches = 0;
-		const pendingBefore = new Map();
-		const lastMatchByFile = new Map();
-
-		for (const rawLine of lines) {
-			let ev;
-			try {
-				ev = JSON.parse(rawLine);
-			} catch {
-				continue;
-			}
-			const evType = ev?.type;
-			if (evType === "end" || evType === "begin") {
-				const fp = ev?.data?.path?.text;
-				if (fp) {
-					const f = formatFile(fp);
-					pendingBefore.delete(f);
-					lastMatchByFile.delete(f);
-				}
-				continue;
-			}
-			if (evType !== "match" && evType !== "context") continue;
-			const fp = ev?.data?.path?.text;
-			const lineNum = Number(ev?.data?.line_number) || 0;
-			const lineText = String(ev?.data?.lines?.text ?? "").replace(/\r?\n$/, "");
-			if (!fp || !lineNum) continue;
-			const file = formatFile(fp);
-
-			if (evType === "context") {
-				if (contextLines > 0) {
-					const lastM = lastMatchByFile.get(file);
-					if (lastM && lineNum > lastM.line && lineNum <= lastM.line + contextLines) {
-						lastM.after.push(`${lineNum}: ${lineText}`);
-					} else {
-						const arr = pendingBefore.get(file) || [];
-						arr.push({ line: lineNum, text: `${lineNum}: ${lineText}` });
-						if (arr.length > contextLines) arr.shift();
-						pendingBefore.set(file, arr);
-					}
-				}
-				continue;
-			}
-
-			// evType === "match"
-			totalMatches += 1;
-			filesSet.add(file);
-			if (matches.length < limit) {
-				const entry = { file, line: lineNum, text: lineText };
-				if (contextLines > 0) {
-					const beforeRaw = pendingBefore.get(file) || [];
-					entry.before = beforeRaw
-						.filter((b) => b.line < lineNum && b.line >= lineNum - contextLines)
-						.map((b) => b.text);
-					entry.after = [];
-					pendingBefore.delete(file);
-					lastMatchByFile.set(file, entry);
-				}
-				matches.push(entry);
-			}
+			return filesOnlyList.slice(0, limit);
 		}
 		return {
-			matches,
-			files: [...filesSet],
-			totalMatches,
-			truncated: totalMatches > limit,
+			matches: rgMatches,
+			files: [...rgFilesSet],
+			totalMatches: rgTotalMatches,
+			truncated: rgTotalMatches > limit,
 		};
 	}
 
@@ -1342,8 +1813,9 @@ async function execAstRewrite(cwd, { pattern, rewrite, lang, path: targetPath = 
 		signal,
 	});
 	return {
-		applied: Boolean(apply),
+		applied: Boolean(apply) && res.exitCode === 0 && !res.timedOut,
 		exitCode: res.exitCode,
+		...(res.timedOut ? { timedOut: true } : {}),
 		wallMs: res.wallMs,
 		output: (res.stdout || res.stderr || "").trim().slice(0, 6000),
 	};
@@ -1650,6 +2122,7 @@ export async function execRunQuiet(
 			wallMs: res.wallMs,
 			totalLines: allLines.length,
 			summary: summarySource.slice(-Math.min(10, cap)),
+			...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
 		};
 	}
 

@@ -516,9 +516,9 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 				encoding: "utf8",
 			});
 
-		// >=2 edits without bestEffort -> auto-enable bestEffort: true
+		// >=2 edits without bestEffort -> preserve agy-fast atomicity (no implicit bestEffort override)
 		const ag1 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }, { path: "b" }] } } })).stdout);
-		assert.deepEqual(ag1, { decision: "allow", overwrite: { bestEffort: true } });
+		assert.deepEqual(ag1, { decision: "allow" });
 		// 1 edit or explicit bestEffort: false -> untouched allow
 		const ag2 = JSON.parse(runApplyGuard(JSON.stringify({ toolCall: { name: "mcp_agy-fast_fast_apply_edits", args: { edits: [{ path: "a" }] } } })).stdout);
 		assert.deepEqual(ag2, { decision: "allow" });

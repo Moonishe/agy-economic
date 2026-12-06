@@ -251,6 +251,18 @@ export class McpBridge {
 				}
 			}
 		}
+
+		// Preserve live connected server schemas and prune servers removed from config.
+		for (const [name, live] of this.pool.entries()) {
+			if (!this.servers.has(name)) {
+				this.pool.delete(name);
+				live.client?.close?.().catch(() => {});
+				continue;
+			}
+			if (live.tools && live.tools.size > 0) {
+				this.schemaIndex.set(name, live.tools);
+			}
+		}
 	}
 
 	listServers() {

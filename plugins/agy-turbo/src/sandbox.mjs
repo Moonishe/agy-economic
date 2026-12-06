@@ -17,9 +17,19 @@ const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
 const MAX_OUTPUT_CHARS_CAP = 24_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
-// Pre-warm QuickJS WASM compilation in the background so the first execute() is instant.
-const wasmPromise = loadQuickJSWasm();
-wasmPromise.catch(() => undefined);
+// Pre-warm QuickJS WASM compilation in the background; retryable on transient failure.
+let wasmPromise;
+function getWasmPromise() {
+	if (!wasmPromise) {
+		wasmPromise = loadQuickJSWasm().catch((err) => {
+			wasmPromise = undefined;
+			throw err;
+		});
+		wasmPromise.catch(() => undefined);
+	}
+	return wasmPromise;
+}
+getWasmPromise();
 
 // Single-line lazy-on-await `$` and `$.pwsh` helper injected before user code.
 // Preserves user line numbers and avoids firing unawaited commands twice across async ticks.
@@ -46,7 +56,7 @@ function formatValue(val) {
 
 const OVERFLOW_TTL_MS = 24 * 60 * 60 * 1000;
 const OVERFLOW_MAX_FILES = 200;
-const OVERFLOW_FILE_RX = /^(?:out|cmd)-.+\.(?:txt|log)$/;
+const OVERFLOW_FILE_RX = /^(?:(?:out|cmd)-.+\.(?:txt|log)|spool-.+\.tmp)$/;
 
 export async function pruneTempOverflowDir(
 	dir = path.join(os.tmpdir(), "agy-turbo"),
@@ -84,7 +94,7 @@ export async function pruneTempOverflowDir(
 			pruned += 1;
 		}
 	}
-	return { pruned, remaining: Math.max(0, kept.length - Math.max(0, kept.length - maxFiles)) };
+	return { pruned, remaining: maxFiles > 0 ? Math.min(kept.length, maxFiles) : kept.length };
 }
 
 async function persistOverflowText(fullText) {
@@ -106,8 +116,9 @@ async function truncateWithOverflow(text, maxChars) {
 	} catch {
 		// Best effort
 	}
-	const headBudget = Math.max(80, Math.floor(maxChars * 0.55));
-	const tailBudget = Math.max(60, Math.floor(maxChars * 0.3));
+	const headBudget = Math.min(Math.max(40, Math.floor(maxChars * 0.55)), Math.floor(maxChars * 0.6));
+	const tailBudget = Math.min(Math.max(20, Math.floor(maxChars * 0.3)), Math.max(0, maxChars - headBudget));
+	if (headBudget + tailBudget >= text.length) return text;
 	const omitted = text.length - headBudget - tailBudget;
 	const note = savedPath
 		? `\n... [truncated ${omitted} chars; full output saved to ${savedPath}] ...\n`
@@ -154,15 +165,20 @@ export class CodeModeRunner {
 		}
 
 		const fallbackTimeoutMs = HEAVY_CODE_RX.test(parsed.code) ? HEAVY_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+		const rawTimeout = parsed.options.timeoutMs ?? timeoutMs;
+		const parsedTimeout = rawTimeout !== undefined && rawTimeout !== null && rawTimeout !== "" ? Number(rawTimeout) : NaN;
 		const effectiveTimeoutMs = Math.min(
 			MAX_TIMEOUT_MS,
-			Math.max(100, Number(parsed.options.timeoutMs ?? timeoutMs ?? fallbackTimeoutMs)),
+			Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : fallbackTimeoutMs),
 		);
 		const deadlineMs = Date.now() + effectiveTimeoutMs;
 
 		let charLimit = DEFAULT_MAX_OUTPUT_CHARS;
 		if (parsed.options.maxOutputTokens !== undefined) {
-			charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, parsed.options.maxOutputTokens * 4));
+			const tok = Number(parsed.options.maxOutputTokens);
+			if (Number.isFinite(tok) && tok > 0) {
+				charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, tok * 4));
+			}
 		} else if (Number.isFinite(Number(maxOutputChars)) && Number(maxOutputChars) > 0) {
 			charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, Number(maxOutputChars)));
 		}
@@ -260,7 +276,7 @@ export class CodeModeRunner {
 		}));
 
 		const sandbox = new CodemodeSandbox({
-			wasm: wasmPromise,
+			wasm: getWasmPromise(),
 			tools: [...localTools, ...dynamicMcpTools],
 			globals: countedGlobals,
 			timeoutMs: effectiveTimeoutMs,
@@ -279,7 +295,7 @@ export class CodeModeRunner {
 				...(signal ? { signal } : {}),
 			});
 		} finally {
-			await sandbox.close();
+			await sandbox.close().catch(() => {});
 		}
 
 		if (result.ok && result.storeWrites) {

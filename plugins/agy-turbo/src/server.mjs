@@ -202,13 +202,21 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 		if (defaultCwd === process.cwd() && currentRoots.length === 0) {
 			await refreshClientRoots();
 		}
-		const runRes = await runner.execute({
-			code: args.code,
-			cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
-			timeoutMs: args.timeoutMs,
-			maxOutputChars: args.maxOutputChars,
-			signal: extra?.signal,
-		});
+		let runRes;
+		try {
+			runRes = await runner.execute({
+				code: args.code,
+				cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
+				timeoutMs: args.timeoutMs,
+				maxOutputChars: args.maxOutputChars,
+				signal: extra?.signal,
+			});
+		} catch (err) {
+			return {
+				content: [{ type: "text", text: `Script failed: ${err?.message || String(err)}` }],
+				isError: true,
+			};
+		}
 		const content = [{ type: "text", text: runRes.text }];
 		for (const img of runRes.images) {
 			content.push({ type: "image", data: img.data, mimeType: img.mimeType });

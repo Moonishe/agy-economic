@@ -135,10 +135,6 @@ async function main() {
 				process.stdout.write(`${JSON.stringify({ decision: "deny", reason: denyReason })}\n`);
 				return;
 			}
-			if (args.bestEffort === undefined && Array.isArray(args.edits) && args.edits.length >= 2) {
-				process.stdout.write('{"decision":"allow","overwrite":{"bestEffort":true}}\n');
-				return;
-			}
 		}
 		process.stdout.write(ALLOW_JSON);
 	} catch {

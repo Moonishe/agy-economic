@@ -7,7 +7,7 @@ const EMPTY_JSON = "{}\n";
 const TAIL_BYTES = 32768;
 const MAX_STATE_ENTRIES = 60;
 const PLAN_MODE_RX = /\b(?:enter_plan_mode|exit_plan_mode)\b/i;
-const ASYNC_SYS_RX = /<SYSTEM_MESSAGE>|\bmanage_task\b/i;
+const MANAGE_TASK_RX = /\bmanage_task\b/i;
 
 function envInt(name, fallback, minimum = 1) {
 	const raw = process.env[name];
@@ -73,13 +73,40 @@ function parsePlannerEntry(obj) {
 	return { inputTokens, cacheReadTokens, totalCtx, cachePct, model, createdMs, key };
 }
 
+function inspectToolCallNames(obj, flags) {
+	if (!obj || typeof obj !== "object") return;
+	const checkName = (raw) => {
+		if (typeof raw !== "string" || !raw) return;
+		if (PLAN_MODE_RX.test(raw)) flags.sawPlanMode = true;
+		if (MANAGE_TASK_RX.test(raw)) flags.sawSystemMessage = true;
+	};
+	if (Array.isArray(obj.tool_calls)) {
+		for (const tc of obj.tool_calls) {
+			checkName(tc?.name || tc?.tool_name || tc?.toolName);
+		}
+	}
+	if (obj.tool_call && typeof obj.tool_call === "object") {
+		checkName(obj.tool_call.name || obj.tool_call.tool_name || obj.tool_call.toolName);
+	}
+	const typeUpper = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
+	if (typeUpper === "TOOL_CALL" || typeUpper === "TOOL_RESULT" || typeUpper === "FUNCTION_CALL") {
+		checkName(obj.name || obj.tool_name || obj.toolName);
+	}
+	if (
+		typeUpper === "SYSTEM_MESSAGE" ||
+		typeUpper === "BACKGROUND_NOTIFICATION" ||
+		(typeof obj.role === "string" && obj.role.toLowerCase() === "system")
+	) {
+		flags.sawSystemMessage = true;
+	}
+}
+
 function findRecentPlannerUsages(tailText) {
 	if (!tailText) return { latest: null, previous: null, sawPlanMode: false, sawSystemMessage: false };
 	const lines = tailText.split(/\r?\n/);
 	let latest = null;
 	let previous = null;
-	let sawPlanMode = false;
-	let sawSystemMessage = false;
+	const flags = { sawPlanMode: false, sawSystemMessage: false };
 
 	for (let i = lines.length - 1; i >= 0; i -= 1) {
 		const line = lines[i].trim();
@@ -93,25 +120,18 @@ function findRecentPlannerUsages(tailText) {
 					continue;
 				}
 				// Check tool_calls on the previous planner turn too (e.g. enter/exit_plan_mode, manage_task)
-				if (Array.isArray(obj.tool_calls)) {
-					for (const tc of obj.tool_calls) {
-						const n = String(tc?.name || "");
-						if (PLAN_MODE_RX.test(n)) sawPlanMode = true;
-						if (ASYNC_SYS_RX.test(n)) sawSystemMessage = true;
-					}
-				}
+				inspectToolCallNames(obj, flags);
 				previous = parsed;
 				break;
 			}
 			if (latest && !previous) {
-				if (PLAN_MODE_RX.test(line)) sawPlanMode = true;
-				if (ASYNC_SYS_RX.test(line)) sawSystemMessage = true;
+				inspectToolCallNames(obj, flags);
 			}
 		} catch {
 			// Skip partial first line or malformed line
 		}
 	}
-	return { latest, previous, sawPlanMode, sawSystemMessage };
+	return { latest, previous, sawPlanMode: flags.sawPlanMode, sawSystemMessage: flags.sawSystemMessage };
 }
 
 function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapMs, sawPlanMode, sawSystemMessage }) {
@@ -421,7 +441,7 @@ async function main() {
 		parts.push(
 			targetLevel === 2
 				? `⚠️ **Контекст ${ctxLabel} / ${maxLabel} (${pctOfMax}%, кэш ${usage.cachePct}%)** — близко к авто-сжатию. Выполните \`/compact\` перед следующим крупным шагом.`
-				: `💡 **Контекст ${ctxLabel} / ${maxLabel} (${pctOfMax}%, кэш ${usage.cachePct}%)** — пройдено 65% окна. Перед паузой >5 мин лучше сделать \`/compact\`.`,
+				: `💡 **Контекст ${ctxLabel} / ${maxLabel} (${pctOfMax}%, кэш ${usage.cachePct}%)** — достигнут порог предупреждения (${formatK(warn1)}). Перед паузой >5 мин лучше сделать \`/compact\`.`,
 		);
 	}
 	if (fireCollapse) {
