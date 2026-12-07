@@ -4,10 +4,19 @@ import path from "node:path";
 import { getModelContextLimit, isShadowModel } from "../src/model-limits.mjs";
 
 const EMPTY_JSON = "{}\n";
-const TAIL_BYTES = 32768;
+const TAIL_BYTES = 131072;
 const MAX_STATE_ENTRIES = 60;
 const PLAN_MODE_RX = /\b(?:enter_plan_mode|exit_plan_mode)\b/i;
 const MANAGE_TASK_RX = /\bmanage_task\b/i;
+const READ_FILE_RX = /^read_file$/i;
+const BATCH_SEARCH_RX = /(?:^|_)fast_batch_search$|^batch_search$/i;
+const QUICK_OUTLINE_RX = /(?:^|_)quick_outline$/i;
+const REPL_EXECUTE_RX = /(?:^|_)repl_execute$/i;
+const DRIP_WINDOW_TURNS = 10;
+const DRIP_MIN_CALLS = 5;
+const DRIP_MIN_TURNS = 4;
+const DRIP_COOLDOWN_STEPS = 30;
+const DRIP_MAX_PER_CHAT = 2;
 
 function envInt(name, fallback, minimum = 1) {
 	const raw = process.env[name];
@@ -73,6 +82,27 @@ function parsePlannerEntry(obj) {
 	return { inputTokens, cacheReadTokens, totalCtx, cachePct, model, createdMs, key };
 }
 
+function extractToolCallNames(obj) {
+	const names = [];
+	if (!obj || typeof obj !== "object") return names;
+	const pushName = (raw) => {
+		if (typeof raw === "string" && raw) names.push(raw);
+	};
+	if (Array.isArray(obj.tool_calls)) {
+		for (const tc of obj.tool_calls) {
+			pushName(tc?.name || tc?.tool_name || tc?.toolName);
+		}
+	}
+	if (obj.tool_call && typeof obj.tool_call === "object") {
+		pushName(obj.tool_call.name || obj.tool_call.tool_name || obj.tool_call.toolName);
+	}
+	const typeUpper = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
+	if (typeUpper === "TOOL_CALL" || typeUpper === "FUNCTION_CALL") {
+		pushName(obj.name || obj.tool_name || obj.toolName);
+	}
+	return names;
+}
+
 function inspectToolCallNames(obj, flags) {
 	if (!obj || typeof obj !== "object") return;
 	const checkName = (raw) => {
@@ -80,16 +110,11 @@ function inspectToolCallNames(obj, flags) {
 		if (PLAN_MODE_RX.test(raw)) flags.sawPlanMode = true;
 		if (MANAGE_TASK_RX.test(raw)) flags.sawSystemMessage = true;
 	};
-	if (Array.isArray(obj.tool_calls)) {
-		for (const tc of obj.tool_calls) {
-			checkName(tc?.name || tc?.tool_name || tc?.toolName);
-		}
-	}
-	if (obj.tool_call && typeof obj.tool_call === "object") {
-		checkName(obj.tool_call.name || obj.tool_call.tool_name || obj.tool_call.toolName);
+	for (const name of extractToolCallNames(obj)) {
+		checkName(name);
 	}
 	const typeUpper = typeof obj.type === "string" ? obj.type.toUpperCase() : "";
-	if (typeUpper === "TOOL_CALL" || typeUpper === "TOOL_RESULT" || typeUpper === "FUNCTION_CALL") {
+	if (typeUpper === "TOOL_RESULT") {
 		checkName(obj.name || obj.tool_name || obj.toolName);
 	}
 	if (
@@ -102,11 +127,35 @@ function inspectToolCallNames(obj, flags) {
 }
 
 function findRecentPlannerUsages(tailText) {
-	if (!tailText) return { latest: null, previous: null, sawPlanMode: false, sawSystemMessage: false };
+	const emptyDrip = { readCount: 0, searchCount: 0, outlineCount: 0, totalCalls: 0, turnsWithDrip: 0, replCount: 0 };
+	if (!tailText) return { latest: null, previous: null, sawPlanMode: false, sawSystemMessage: false, drip: emptyDrip };
 	const lines = tailText.split(/\r?\n/);
 	let latest = null;
 	let previous = null;
 	const flags = { sawPlanMode: false, sawSystemMessage: false };
+	const drip = { ...emptyDrip };
+	let plannerTurnCount = 0;
+	let currentTurnHasDrip = false;
+
+	const recordDripNames = (obj) => {
+		for (const name of extractToolCallNames(obj)) {
+			if (REPL_EXECUTE_RX.test(name)) {
+				drip.replCount += 1;
+			} else if (READ_FILE_RX.test(name)) {
+				drip.readCount += 1;
+				drip.totalCalls += 1;
+				currentTurnHasDrip = true;
+			} else if (BATCH_SEARCH_RX.test(name)) {
+				drip.searchCount += 1;
+				drip.totalCalls += 1;
+				currentTurnHasDrip = true;
+			} else if (QUICK_OUTLINE_RX.test(name)) {
+				drip.outlineCount += 1;
+				drip.totalCalls += 1;
+				currentTurnHasDrip = true;
+			}
+		}
+	};
 
 	for (let i = lines.length - 1; i >= 0; i -= 1) {
 		const line = lines[i].trim();
@@ -115,23 +164,44 @@ function findRecentPlannerUsages(tailText) {
 			const obj = JSON.parse(line);
 			const parsed = parsePlannerEntry(obj);
 			if (parsed) {
+				if (plannerTurnCount > 0 && currentTurnHasDrip) {
+					drip.turnsWithDrip += 1;
+				}
+				currentTurnHasDrip = false;
+				plannerTurnCount += 1;
+
 				if (!latest) {
 					latest = parsed;
-					continue;
+				} else if (!previous) {
+					// Check tool_calls on the previous planner turn too (e.g. enter/exit_plan_mode, manage_task)
+					inspectToolCallNames(obj, flags);
+					previous = parsed;
 				}
-				// Check tool_calls on the previous planner turn too (e.g. enter/exit_plan_mode, manage_task)
-				inspectToolCallNames(obj, flags);
-				previous = parsed;
-				break;
+
+				if (plannerTurnCount <= DRIP_WINDOW_TURNS) {
+					recordDripNames(obj);
+				}
+				if (plannerTurnCount >= DRIP_WINDOW_TURNS && previous) {
+					if (currentTurnHasDrip) drip.turnsWithDrip += 1;
+					currentTurnHasDrip = false;
+					break;
+				}
+				continue;
 			}
 			if (latest && !previous) {
 				inspectToolCallNames(obj, flags);
+			}
+			if (plannerTurnCount > 0 && plannerTurnCount < DRIP_WINDOW_TURNS) {
+				recordDripNames(obj);
 			}
 		} catch {
 			// Skip partial first line or malformed line
 		}
 	}
-	return { latest, previous, sawPlanMode: flags.sawPlanMode, sawSystemMessage: flags.sawSystemMessage };
+	if (currentTurnHasDrip) {
+		drip.turnsWithDrip += 1;
+	}
+	return { latest, previous, sawPlanMode: flags.sawPlanMode, sawSystemMessage: flags.sawSystemMessage, drip };
 }
 
 function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapMs, sawPlanMode, sawSystemMessage }) {
@@ -345,6 +415,16 @@ async function main() {
 	const prevHeavyCollapses = Array.isArray(prev.heavyCollapseSteps)
 		? prev.heavyCollapseSteps.filter((s) => Number.isFinite(s) && initialNumSteps - s <= 50)
 		: [];
+	const prevDripNudgeStep = Number.isFinite(Number(prev.dripNudgeStep)) ? Number(prev.dripNudgeStep) : -999;
+	const prevDripNudgeCount = Number.isFinite(Number(prev.dripNudgeCount)) ? Number(prev.dripNudgeCount) : 0;
+
+	const drip = recent.drip || { readCount: 0, searchCount: 0, outlineCount: 0, totalCalls: 0, turnsWithDrip: 0, replCount: 0 };
+	const fireDripNudge =
+		drip.totalCalls >= DRIP_MIN_CALLS &&
+		drip.turnsWithDrip >= DRIP_MIN_TURNS &&
+		drip.replCount === 0 &&
+		prevDripNudgeCount < DRIP_MAX_PER_CHAT &&
+		initialNumSteps - prevDripNudgeStep >= DRIP_COOLDOWN_STEPS;
 
 	const isSharpDrop =
 		!wasCompacted &&
@@ -358,7 +438,7 @@ async function main() {
 	const fireKvReminder = !prev.kvReminderSent && usage.totalCtx >= kvReminderCtx;
 
 	const shouldEmitSoftReminder = fireKvReminder && !modelSwitched && !fireSharpDrop && !fireCollapse;
-	const willEmit = fireLevel || fireCollapse || fireSharpDrop || modelSwitched || shouldEmitSoftReminder;
+	const willEmit = fireLevel || fireCollapse || fireSharpDrop || modelSwitched || shouldEmitSoftReminder || fireDripNudge;
 
 	const countedCollapse = fireCollapse || fireSharpDrop;
 	const nextHeavyCollapses =
@@ -370,6 +450,8 @@ async function main() {
 	const nextLevel = wasCompacted ? targetLevel : Math.max(prevLevel, targetLevel);
 	const nextKvReminderSent = Boolean(prev.kvReminderSent || fireKvReminder || modelSwitched || countedCollapse);
 	const nextLastDropKey = fireSharpDrop ? usage.key : prev.lastDropKey;
+	const nextDripNudgeStep = fireDripNudge ? initialNumSteps : prev.dripNudgeStep;
+	const nextDripNudgeCount = fireDripNudge ? prevDripNudgeCount + 1 : prevDripNudgeCount;
 	const nextState = {
 		level: nextLevel,
 		totalCtx: usage.totalCtx,
@@ -380,6 +462,8 @@ async function main() {
 		...(nextLastDropKey ? { lastDropKey: nextLastDropKey } : {}),
 		lastCollapseStep: countedCollapse ? initialNumSteps : prev.lastCollapseStep,
 		heavyCollapseSteps: nextHeavyCollapses,
+		...(Number.isFinite(Number(nextDripNudgeStep)) ? { dripNudgeStep: nextDripNudgeStep } : {}),
+		...(nextDripNudgeCount > 0 ? { dripNudgeCount: nextDripNudgeCount } : {}),
 		updatedAt: Date.now(),
 	};
 
@@ -393,7 +477,9 @@ async function main() {
 		prev.kvReminderSent !== nextState.kvReminderSent ||
 		prev.lastDropKey !== nextState.lastDropKey ||
 		prev.lastCollapseStep !== nextState.lastCollapseStep ||
-		prevHeavyCollapses.length !== nextHeavyCollapses.length;
+		prevHeavyCollapses.length !== nextHeavyCollapses.length ||
+		prev.dripNudgeStep !== nextState.dripNudgeStep ||
+		prevDripNudgeCount !== nextDripNudgeCount;
 
 	if (stateChanged) {
 		state[convId] = nextState;
@@ -456,6 +542,19 @@ async function main() {
 		);
 	}
 
+	let dripNote = "";
+	if (fireDripNudge) {
+		const counts = [];
+		if (drip.readCount > 0) counts.push(`${drip.readCount} read_file`);
+		if (drip.searchCount > 0) counts.push(`${drip.searchCount} batch_search`);
+		if (drip.outlineCount > 0) counts.push(`${drip.outlineCount} quick_outline`);
+		const breakdown = counts.join(" + ");
+		dripNote = `[agy-turbo] ${breakdown} over ${drip.turnsWithDrip} turns (0 repl_execute): batch remaining greps/reads into one repl_execute (grep -> read/astOutline/astExtract -> return summary).`;
+		parts.push(
+			`⚡ **Серия чтений (${breakdown} за ${drip.turnsWithDrip} ходов)** — подсказал объединить оставшиеся поиски/чтения в один \`repl_execute\`.`,
+		);
+	}
+
 	let modelNote = "";
 	if (repeatedHeavyCollapse) {
 		modelNote = "[context-guard] Repeated KV-cache drops at >=150K. Suggest /compact to user; avoid exit_plan_mode or model switches.";
@@ -467,6 +566,9 @@ async function main() {
 		modelNote = "[context-guard] KV-cache dropped. Avoid exit_plan_mode or model switches at >=80K; suggest /compact if context is high.";
 	} else if (shouldEmitSoftReminder) {
 		modelNote = "[context-guard] Context >=80K: keep 1 model/chat, avoid Plan Mode toggles (breaks KV-cache), and delegate bulk/non-trivial images to a subagent at >=150K.";
+	}
+	if (dripNote) {
+		modelNote = modelNote ? `${modelNote}\n${dripNote}` : dripNote;
 	}
 
 	process.stdout.write(

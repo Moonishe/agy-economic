@@ -7,6 +7,21 @@ description: Execute multi-step JavaScript pipelines in a Pi 1.0 QuickJS WASM sa
 
 Combines **Claude Code** `$` / `$.pwsh` shell & positional file ergonomics with **Pi 1.0 QuickJS WASM** isolation, built-in **`distill()`**, and a **plugin-aware lazy MCP gateway**.
 
+## 0. Read-Only Multi-File Investigation (3rd-Call Rule)
+
+Before making a **3rd consecutive exploratory call** (`batch_search` / `read_file` / `quick_outline`) for the same question, collapse the remaining `grep` + `read`/`astOutline`/`astExtract` chain into **one `repl_execute` call** and return only the compact findings:
+
+```js
+// @options: {"max_output_tokens": 3000, "timeout_ms": 60000}
+const g = await grep("fn handle_|struct Store", { path: "src-tauri/src", glob: "*.rs", contextLines: 2, limit: 60 });
+const out = {};
+for (const f of g.files.slice(0, 8)) {
+	out[f] = await astOutline(f, { view: "signatures" });
+}
+const extracted = g.files[0] ? await astExtract(g.files[0], ["handle_event", "Store"]) : null;
+return { hits: g.matches.slice(0, 40), outline: out, extracted };
+```
+
 ## 1. Search -> Edit -> Verify in One Turn
 
 ```js

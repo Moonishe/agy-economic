@@ -4,6 +4,7 @@ import path from "node:path";
 const ALLOW_JSON = '{"decision":"allow"}\n';
 const MAX_INSPECT_BYTES = 2 * 1024 * 1024;
 const MAX_REPORTED_LINES = 6;
+const MAX_REPORTED_CONFLICTS = 20;
 
 function resolveEditFilePath(rawPath, args, payload) {
 	if (typeof rawPath !== "string" || !rawPath.trim()) return null;
@@ -21,89 +22,184 @@ function resolveEditFilePath(rawPath, args, payload) {
 	return null;
 }
 
-function findExactMatchLines(text, needle) {
-	const lines = [];
-	let pos = 0;
-	let count = 0;
-	let lineNo = 1;
-	let scannedIdx = 0;
-	while (pos <= text.length) {
-		const idx = text.indexOf(needle, pos);
-		if (idx === -1) break;
-		count += 1;
-		if (lines.length < MAX_REPORTED_LINES) {
-			for (let i = scannedIdx; i < idx; i++) {
-				if (text.charCodeAt(i) === 10) lineNo += 1;
-			}
-			scannedIdx = idx;
-			lines.push(lineNo);
-		}
-		pos = idx + Math.max(1, needle.length);
+function computeLineStarts(text) {
+	const starts = [0];
+	for (let i = 0; i < text.length; i++) {
+		if (text.charCodeAt(i) === 10) starts.push(i + 1);
 	}
-	return { count, lines };
+	if (text.length > 0 && starts[starts.length - 1] === text.length) {
+		starts.pop();
+	}
+	return starts;
 }
 
-function findAmbiguousTargetReason(args, payload) {
-	if (args.dryRun === true || !Array.isArray(args.edits)) return null;
-	const fileTextCache = new Map();
-	for (const edit of args.edits) {
-		if (!edit || typeof edit !== "object" || edit.createFile === true || typeof edit.create === "string") continue;
-		if (!Array.isArray(edit.hunks) || edit.hunks.length === 0) continue;
-		const filePath = resolveEditFilePath(edit.path, args, payload);
-		if (!filePath) continue;
+function offsetToLine(lineStarts, offset) {
+	let lo = 0;
+	let hi = lineStarts.length - 1;
+	while (lo <= hi) {
+		const mid = (lo + hi) >> 1;
+		if (lineStarts[mid] <= offset) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return Math.max(1, hi + 1);
+}
 
-		let text = fileTextCache.get(filePath);
-		if (text === undefined) {
-			try {
-				const st = fs.statSync(filePath);
-				if (!st.isFile() || st.size === 0 || st.size > MAX_INSPECT_BYTES) {
-					fileTextCache.set(filePath, null);
-					continue;
-				}
-				text = fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n");
-				fileTextCache.set(filePath, text);
-			} catch {
-				fileTextCache.set(filePath, null);
-				continue;
-			}
+function getLineWindow(text, lineStarts, startLine, endLine) {
+	let windowStart = 0;
+	let windowEnd = text.length;
+	if (startLine !== undefined && startLine !== null) {
+		const s = Number.isFinite(Number(startLine)) ? Math.trunc(Number(startLine)) : 0;
+		if (s >= 1) {
+			if (s > lineStarts.length) return { windowStart: text.length, windowEnd: text.length };
+			windowStart = lineStarts[s - 1];
 		}
-		if (!text) continue;
+	}
+	if (endLine !== undefined && endLine !== null) {
+		const e = Number.isFinite(Number(endLine)) ? Math.trunc(Number(endLine)) : 0;
+		if (e >= 1 && e < lineStarts.length) {
+			windowEnd = lineStarts[e];
+		}
+	}
+	if (windowEnd < windowStart) return { windowStart, windowEnd: windowStart };
+	return { windowStart, windowEnd };
+}
 
-		for (let idx = 0; idx < edit.hunks.length; idx++) {
-			const hunk = edit.hunks[idx];
-			if (!hunk || typeof hunk !== "object") continue;
-			if (hunk.replaceAll === true) continue;
-			if (hunk.startLine !== undefined || hunk.endLine !== undefined) continue;
-			if (typeof hunk.target !== "string" || hunk.target.length === 0) continue;
-
-			const normTarget = hunk.target.replace(/\r\n/g, "\n");
-			const isShortOrSingleLine = !normTarget.includes("\n") || normTarget.trim().length <= 80;
-			if (!isShortOrSingleLine) continue;
-
-			// If any earlier hunk in the same file might touch this target, skip to avoid false positives.
-			let touchedByEarlier = false;
-			for (let prev = 0; prev < idx; prev++) {
-				const p = edit.hunks[prev];
-				const pTarget = typeof p?.target === "string" ? p.target.replace(/\r\n/g, "\n") : "";
-				const pRepl = typeof p?.replacement === "string" ? p.replacement.replace(/\r\n/g, "\n") : "";
-				if (
-					(pTarget && (pTarget.includes(normTarget) || normTarget.includes(pTarget))) ||
-					(pRepl && (pRepl.includes(normTarget) || normTarget.includes(pRepl)))
-				) {
-					touchedByEarlier = true;
-					break;
-				}
-			}
-			if (touchedByEarlier) continue;
-
-			const { count, lines } = findExactMatchLines(text, normTarget);
-			if (count >= 2) {
-				const lineList = lines.join(", ") + (count > lines.length ? ", ..." : "");
-				return `${edit.path} hunk #${idx + 1}: target matched ${count} times (lines: ${lineList}). Add startLine/endLine, include 3-5 unique surrounding lines, or set replaceAll: true.`;
-			}
+function parseMaybeArray(val) {
+	if (Array.isArray(val)) return val;
+	if (typeof val === "string") {
+		try {
+			const parsed = JSON.parse(val);
+			return Array.isArray(parsed) ? parsed : null;
+		} catch {
+			return null;
 		}
 	}
 	return null;
+}
+
+function resolveHunkTarget(hunk) {
+	if (typeof hunk.target === "string") return hunk.target;
+	if (typeof hunk.oldText === "string") return hunk.oldText;
+	if (typeof hunk.old_string === "string") return hunk.old_string;
+	return "";
+}
+
+function findConflicts(args, payload) {
+	if (args.dryRun === true) return [];
+	const edits = parseMaybeArray(args.edits);
+	if (!edits) return [];
+	const fileCache = new Map();
+	const mergedByFile = new Map();
+	const conflicts = [];
+
+	for (const edit of edits) {
+		if (!edit || typeof edit !== "object" || edit.createFile === true || typeof edit.create === "string") continue;
+		const hunks = parseMaybeArray(edit.hunks);
+		if (!hunks || hunks.length === 0) continue;
+		const filePath = resolveEditFilePath(edit.path, args, payload);
+		if (!filePath) continue;
+		const fileKey = process.platform === "win32" ? filePath.toLowerCase() : filePath;
+		let entry = mergedByFile.get(fileKey);
+		if (!entry) {
+			entry = { filePath, displayPath: edit.path, hunks: [] };
+			mergedByFile.set(fileKey, entry);
+		}
+		entry.hunks.push(...hunks);
+	}
+
+	for (const { filePath, displayPath, hunks } of mergedByFile.values()) {
+		let cached = fileCache.get(filePath);
+		if (cached === undefined) {
+			try {
+				const st = fs.statSync(filePath);
+				if (!st.isFile() || st.size === 0 || st.size > MAX_INSPECT_BYTES) {
+					fileCache.set(filePath, null);
+					continue;
+				}
+				const text = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+				cached = { text, lineStarts: computeLineStarts(text) };
+				fileCache.set(filePath, cached);
+			} catch {
+				fileCache.set(filePath, null);
+				continue;
+			}
+		}
+		if (!cached) continue;
+		const { text, lineStarts } = cached;
+
+		const spans = [];
+		for (let idx = 0; idx < hunks.length; idx++) {
+			const hunk = hunks[idx];
+			if (!hunk || typeof hunk !== "object") continue;
+			const rawTarget = resolveHunkTarget(hunk);
+			if (rawTarget.length === 0) continue;
+
+			const normTarget = rawTarget.replace(/\r\n/g, "\n");
+			const { windowStart, windowEnd } = getLineWindow(text, lineStarts, hunk.startLine, hunk.endLine);
+
+			const offsets = [];
+			let pos = windowStart;
+			while (pos <= windowEnd - normTarget.length) {
+				const found = text.indexOf(normTarget, pos);
+				if (found === -1 || found + normTarget.length > windowEnd) break;
+				offsets.push(found);
+				pos = found + Math.max(1, normTarget.length);
+			}
+
+			if (hunk.replaceAll !== true) {
+				if (offsets.length >= 2) {
+					const lines = offsets.slice(0, MAX_REPORTED_LINES).map((o) => offsetToLine(lineStarts, o));
+					const lineList = lines.join(", ") + (offsets.length > lines.length ? ", ..." : "");
+					conflicts.push(
+						`${displayPath} hunk #${idx + 1}: target matched ${offsets.length} times (lines: ${lineList}). Add startLine/endLine, include 3-5 unique surrounding lines, or set replaceAll: true.`,
+					);
+					continue;
+				}
+				if (offsets.length === 1) {
+					if (normTarget.length > 1) {
+						const nextOverlap = text.indexOf(normTarget, offsets[0] + 1);
+						if (nextOverlap !== -1 && nextOverlap + normTarget.length <= windowEnd) {
+							const line = offsetToLine(lineStarts, offsets[0]);
+							conflicts.push(
+								`${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${line}). Include more surrounding text or set replaceAll: true.`,
+							);
+							continue;
+						}
+					}
+					spans.push({ start: offsets[0], end: offsets[0] + normTarget.length, hunkIndex: idx });
+				}
+			} else {
+				for (const start of offsets) {
+					spans.push({ start, end: start + normTarget.length, hunkIndex: idx });
+				}
+			}
+		}
+
+		if (spans.length >= 2) {
+			spans.sort((a, b) => a.start - b.start || a.end - b.end);
+			let maxEndSpan = spans[0];
+			const reportedPairs = new Set();
+			for (let i = 1; i < spans.length; i++) {
+				const curr = spans[i];
+				if (curr.start < maxEndSpan.end && curr.hunkIndex !== maxEndSpan.hunkIndex) {
+					const a = Math.min(maxEndSpan.hunkIndex, curr.hunkIndex);
+					const b = Math.max(maxEndSpan.hunkIndex, curr.hunkIndex);
+					const pairKey = `${a}:${b}`;
+					if (!reportedPairs.has(pairKey)) {
+						reportedPairs.add(pairKey);
+						const line = offsetToLine(lineStarts, curr.start);
+						conflicts.push(
+							`${displayPath}: hunk #${a + 1} and hunk #${b + 1} overlap near line ${line}. Combine them into one hunk using the current file text.`,
+						);
+					}
+				}
+				if (curr.end > maxEndSpan.end) {
+					maxEndSpan = curr;
+				}
+			}
+		}
+	}
+	return conflicts;
 }
 
 async function main() {
@@ -130,9 +226,13 @@ async function main() {
 		}
 		const args = payload?.toolCall?.args || payload?.tool_input;
 		if (args && typeof args === "object" && !Array.isArray(args)) {
-			const denyReason = findAmbiguousTargetReason(args, payload);
-			if (denyReason) {
-				process.stdout.write(`${JSON.stringify({ decision: "deny", reason: denyReason })}\n`);
+			const conflicts = findConflicts(args, payload);
+			if (conflicts.length > 0) {
+				const shown = conflicts.slice(0, MAX_REPORTED_CONFLICTS);
+				if (conflicts.length > shown.length) {
+					shown.push(`... (+${conflicts.length - shown.length} more conflict(s))`);
+				}
+				process.stdout.write(`${JSON.stringify({ decision: "deny", reason: shown.join("\n") })}\n`);
 				return;
 			}
 		}

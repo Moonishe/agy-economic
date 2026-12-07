@@ -599,6 +599,95 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		);
 		assert.deepEqual(agUniqueCtx, { decision: "allow" });
 
+		// Multi-line >80-char duplicate + earlier hunk containing later target (no touchedByEarlier skip) + overlap -> all collected into one deny
+		const multiFile = path.join(workDir, "multi-conflict.rs");
+		const bigDupBlock = [
+			"fn repeated_helper_block(alpha: usize, beta: usize) -> usize {",
+			"    let intermediate_value = alpha.saturating_add(beta);",
+			"    intermediate_value",
+			"}",
+		].join("\n");
+		await fsp.writeFile(
+			multiFile,
+			[
+				"// header",
+				bigDupBlock,
+				"// middle unique section",
+				"fn unique_outer() {",
+				"    let x = 1;",
+				"    match x {",
+				"        1 => Some(1),",
+				"        _ => None,",
+				"    }",
+				"}",
+				bigDupBlock,
+				"fn another_match(y: i32) -> Option<i32> {",
+				"    match y {",
+				"        2 => Some(2),",
+				"        _ => None,",
+				"    }",
+				"}",
+			].join("\n"),
+			"utf8",
+		);
+		const agMultiConflict = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: {
+							edits: [
+								{
+									path: "multi-conflict.rs",
+									hunks: [
+										// Hunk #1: >80-char multi-line duplicate
+										{ target: bigDupBlock, replacement: "// replaced" },
+										// Hunk #2: unique outer block containing "_ => None,\n    }\n}"
+										{
+											target: "fn unique_outer() {\n    let x = 1;\n    match x {\n        1 => Some(1),\n        _ => None,\n    }\n}",
+											replacement: "fn unique_outer() {}",
+										},
+										// Hunk #3: duplicate contained inside hunk #2 (must NOT be skipped!)
+										{ target: "        _ => None,\n    }\n}", replacement: "        _ => Some(0),\n    }\n}" },
+										// Hunk #4: unique match overlapping hunk #2
+										{ target: "    let x = 1;\n    match x {", replacement: "    let x = 2;\n    match x {" },
+									],
+								},
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(agMultiConflict.decision, "deny");
+		assert.match(agMultiConflict.reason, /hunk #1: target matched 2 times/);
+		assert.match(agMultiConflict.reason, /hunk #3: target matched 2 times/);
+		assert.match(agMultiConflict.reason, /hunk #2 and hunk #4 overlap/);
+
+		// UTF-8 BOM file + cross-entry same-file overlap + oldText alias -> caught in one deny
+		const bomFile = path.join(workDir, "bom-conflict.ts");
+		await fsp.writeFile(bomFile, "\uFEFFconst dup = 1;\nconst uniqueA = 10;\nconst uniqueB = 20;\nconst dup = 1;\n", "utf8");
+		const agBomCross = JSON.parse(
+			runApplyGuard(
+				JSON.stringify({
+					workspacePaths: [workDir],
+					toolCall: {
+						name: "mcp_agy-fast_fast_apply_edits",
+						args: {
+							edits: [
+								{ path: "bom-conflict.ts", hunks: [{ oldText: "const dup = 1;", replacement: "const dup = 2;" }, { target: "const uniqueA = 10;\nconst uniqueB = 20;", replacement: "const x = 1;" }] },
+								{ path: "bom-conflict.ts", hunks: [{ target: "const uniqueB = 20;", replacement: "const uniqueB = 21;" }] },
+							],
+						},
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(agBomCross.decision, "deny");
+		assert.match(agBomCross.reason, /hunk #1: target matched 2 times \(lines: 1, 4\)/);
+		assert.match(agBomCross.reason, /hunk #2 and hunk #3 overlap/);
+
 		// mcp_config.json exposes run_quiet eagerly alongside execute & search_tools
 		const mcpCfg = JSON.parse(await fsp.readFile(path.join(pluginRoot, "mcp_config.json"), "utf8"));
 		assert.equal(mcpCfg.mcpServers?.repl?.tools?.run_quiet?.eager, true);
@@ -833,6 +922,44 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(resCargoHint.timedOut, true);
 		assert.match(resCargoHint.hint || "", /full\/unfiltered cargo test.*cargo test -p <crate>.*run_command/i);
 		if (resCargoHint.fullOutputPath) await fsp.rm(resCargoHint.fullOutputPath, { force: true });
+
+		// cargo test --lib --quiet 2>&1 (shell redirection, no test filter) -> still counts as full/unfiltered cargo test
+		const cargoLibSimCmd = process.platform === "win32"
+			? '# cargo test --lib --quiet 2>&1\nWrite-Host "....... 7/761"; Start-Sleep -Seconds 4'
+			: '# cargo test --lib --quiet 2>&1\necho "....... 7/761"; sleep 4';
+		const resCargoLibHint = await execRunQuiet(workDir, {
+			command: cargoLibSimCmd,
+			timeoutMs: 1200,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resCargoLibHint.ok, false);
+		assert.equal(resCargoLibHint.timedOut, true);
+		assert.match(resCargoLibHint.hint || "", /full\/unfiltered cargo test/i);
+		if (resCargoLibHint.fullOutputPath) await fsp.rm(resCargoLibHint.fullOutputPath, { force: true });
+
+		// ANSI stripping + cargo --quiet dots filtered + "0 failed" not matched as error while real failure IS picked
+		const ansiAndCargoCmd = `node -e "console.log('\\x1b[32m   Compiling foo v0.1.0\\x1b[0m'); console.log('...i... 7/761'); console.log('test result: ok. 46 passed; 0 failed; 0 ignored'); console.log('\\x1b[31merror[E0425]: cannot find value x\\x1b[0m'); process.exit(1);"`;
+		const resAnsi = await execRunQuiet(workDir, {
+			command: ansiAndCargoCmd,
+			timeoutMs: 5000,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resAnsi.ok, false);
+		assert.ok(resAnsi.errors.every((l) => !/\x1B\[/.test(l)), `ANSI codes not stripped: ${JSON.stringify(resAnsi.errors)}`);
+		assert.ok(resAnsi.errors.every((l) => !/^\.\.\.i\.\.\./.test(l)), `cargo quiet dots leaked: ${JSON.stringify(resAnsi.errors)}`);
+		assert.ok(resAnsi.errors.some((l) => l.includes("error[E0425]: cannot find value x")));
+		// Verify "0 failed" alone does not trigger ERROR_LINE_RX
+		const zeroFailedCmd = `node -e "console.log('line A'); console.log('test result: ok. 46 passed; 0 failed'); console.log('line B'); console.log('line C'); console.log('line D'); console.log('real error here'); process.exit(1);"`;
+		const resZeroFailed = await execRunQuiet(workDir, {
+			command: zeroFailedCmd,
+			timeoutMs: 5000,
+			shell: process.platform === "win32" ? "pwsh" : "bash",
+		});
+		assert.equal(resZeroFailed.ok, false);
+		assert.ok(resZeroFailed.errors.some((l) => l.includes("real error here")));
+		assert.ok(!resZeroFailed.errors.some((l) => l.includes("line A")), `0 failed falsely matched ERROR_LINE_RX: ${JSON.stringify(resZeroFailed.errors)}`);
+		if (resAnsi.fullOutputPath) await fsp.rm(resAnsi.fullOutputPath, { force: true });
+		if (resZeroFailed.fullOutputPath) await fsp.rm(resZeroFailed.fullOutputPath, { force: true });
 	});
 
 	await test("10. findRgBinary() broken-candidate fallback, missing-path grep/glob errors (no false rg.exe ENOENT), JS fallback, and McpBridge alias-cache dedup", async () => {

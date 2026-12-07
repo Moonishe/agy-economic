@@ -370,3 +370,66 @@ test("9-12. New scenarios: write(undefined) preserves file, NaN options sanitize
 		await fsp.rm(tmp, { recursive: true, force: true });
 	}
 });
+
+test("13. context-guard read-drip detector fires on >=5 reads/searches across >=4 turns with 0 repl_execute, respects cooldown/max-2, and merges with other alerts", async () => {
+	const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-turbo-reg13-"));
+	try {
+		const hookPath = path.join(pluginRoot, "hooks", "context-guard.mjs");
+		const stateFile = path.join(tmp, "state.json");
+		const runGuard = (payload) => {
+			const res = spawnSync(process.execPath, [hookPath], {
+				input: JSON.stringify(payload),
+				env: { ...process.env, CONTEXT_GUARD_STATE_FILE: stateFile },
+				encoding: "utf8",
+			});
+			assert.equal(res.status, 0, res.stderr);
+			return JSON.parse(res.stdout);
+		};
+
+		// 13a: 4 turns with 4 read_file + 2 fast_batch_search (6 calls >= 5, 4 turns >= 4, 0 repl_execute) -> fires once
+		const tDrip = path.join(tmp, "drip.jsonl");
+		const dripLines = [
+			{ step_index: 1, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:00:00Z", input_tokens: 5000, cache_read_tokens: 20000, tool_calls: [{ name: "mcp_agy-fast_fast_batch_search" }] },
+			{ step_index: 3, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:00:10Z", input_tokens: 5000, cache_read_tokens: 25000, tool_calls: [{ name: "read_file" }, { name: "read_file" }] },
+			{ step_index: 5, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:00:20Z", input_tokens: 5000, cache_read_tokens: 30000, tool_calls: [{ name: "mcp_agy-fast_fast_batch_search" }] },
+			{ step_index: 7, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:00:30Z", input_tokens: 5000, cache_read_tokens: 35000, tool_calls: [{ name: "read_file" }, { name: "read_file" }] },
+		];
+		await fsp.writeFile(tDrip, `${dripLines.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
+
+		const r1 = runGuard({ conversationId: "conv-drip", transcriptPath: tDrip, initialNumSteps: 10 });
+		assert.ok(r1.injectSteps?.length === 1, "Expected 1 injected step on read-drip");
+		assert.match(r1.injectSteps[0].systemMessage.systemMessage, /\[agy-turbo\] 4 read_file \+ 2 batch_search over 4 turns/);
+
+		// 13b: Cooldown 30 steps -> step 25 must NOT fire
+		const rCooldown = runGuard({ conversationId: "conv-drip", transcriptPath: tDrip, initialNumSteps: 25 });
+		assert.deepEqual(rCooldown, {});
+
+		// 13c: Step 40 (>= 30 steps later) -> fires 2nd time AND merges with context-guard alert when ctx >= 80K
+		await fsp.appendFile(
+			tDrip,
+			`${JSON.stringify({ step_index: 39, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:02:00Z", input_tokens: 10000, cache_read_tokens: 80000, tool_calls: [{ name: "read_file" }] })}\n`,
+			"utf8",
+		);
+		const r2 = runGuard({ conversationId: "conv-drip", transcriptPath: tDrip, initialNumSteps: 40 });
+		assert.equal(r2.injectSteps?.length, 1, "Must merge context-guard and agy-turbo drip nudge into 1 systemMessage");
+		const mergedMsg = r2.injectSteps[0].systemMessage.systemMessage;
+		assert.match(mergedMsg, /\[context-guard\]/);
+		assert.match(mergedMsg, /\[agy-turbo\]/);
+
+		// 13d: Max 2 times per chat -> step 80 (+40 steps) must NOT fire a 3rd time
+		const rMax = runGuard({ conversationId: "conv-drip", transcriptPath: tDrip, initialNumSteps: 80 });
+		assert.deepEqual(rMax, {});
+
+		// 13e: Presence of repl_execute in the last 10 turns suppresses the nudge
+		const tWithRepl = path.join(tmp, "drip-repl.jsonl");
+		const withReplLines = [
+			...dripLines,
+			{ step_index: 9, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-06T10:00:40Z", input_tokens: 5000, cache_read_tokens: 38000, tool_calls: [{ name: "mcp_agy-turbo_repl_execute" }] },
+		];
+		await fsp.writeFile(tWithRepl, `${withReplLines.map((o) => JSON.stringify(o)).join("\n")}\n`, "utf8");
+		const rRepl = runGuard({ conversationId: "conv-repl", transcriptPath: tWithRepl, initialNumSteps: 10 });
+		assert.deepEqual(rRepl, {});
+	} finally {
+		await fsp.rm(tmp, { recursive: true, force: true });
+	}
+});

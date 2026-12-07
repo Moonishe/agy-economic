@@ -1550,7 +1550,12 @@ function truncateDeepStrings(val, maxStr = 180, depth = 0) {
 	return val;
 }
 
-const ERROR_LINE_RX = /\b(?:error|exception|traceback|fatal|fail(?:ed|ure)?|panic|err!|syntaxerror|typeerror|referenceerror)\b/i;
+const ANSI_ESCAPE_RX = /\x1B(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1B]*(?:\x07|\x1B\\)|[@-Z\\-_])/g;
+function stripAnsi(text) {
+	return String(text || "").replace(ANSI_ESCAPE_RX, "");
+}
+
+const ERROR_LINE_RX = /(?:\b(?:error|exception|traceback|fatal|panic|err!|syntaxerror|typeerror|referenceerror)\b|(?<!\b0\s+)\bfail(?:ed|ure)?\b)/i;
 
 const DISTILL_WRAPPER_KEYS = new Set(["data", "sampleSize", "maxErrors"]);
 
@@ -1872,7 +1877,7 @@ async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100,
 	};
 }
 
-const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing)\b/;
+const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing)\b|^\s*[.i]+(?:\s+\d+\/\d+)?\s*$/;
 const PWSH_SYNTAX_RX = /(?:\$env:|\$LASTEXITCODE|\bSet-Location\b|\bGet-ChildItem\b|\bSelect-Object\b|\bSelect-String\b|\bRemove-Item\b|\bWrite-Host\b|\bJoin-Path\b|\bTest-Path\b|@\s*['"])/i;
 const DOC_OR_ATTR_LINE_RX = /^(?:#\[|\/\/\/|\/\/!|\/\*\*|\*\/|\*(?:\s|$)|@(?!import\b|media\b|keyframes\b|layer\b)[A-Za-z_])/;
 
@@ -2078,12 +2083,60 @@ async function execAstExtract(
 	};
 }
 
+function isNarrowCargoTest(cmd) {
+	const m = /\bcargo\s+(?:\+\S+\s+)?test\b([^\n;&|]*)/i.exec(cmd);
+	if (!m) return false;
+	const rest = m[1] || "";
+	if (/(?:^|\s)(?:--workspace|--all)(?:\s|$)/i.test(rest)) return false;
+	const tokens = rest.trim().split(/\s+/).filter(Boolean);
+	const VALUE_FLAGS = new Set([
+		"-p", "--package", "--test", "--bin", "--example", "--bench",
+		"--manifest-path", "--target", "--target-dir", "--features", "-F",
+		"--profile", "--color", "--jobs", "-j", "--message-format", "--config", "-Z", "--exclude",
+	]);
+	const TEST_BIN_VALUE_FLAGS = new Set(["--skip", "--format", "--color", "--test-threads", "--logfile"]);
+	let hasScopedPkgOrTarget = false;
+	let hasTestFilter = false;
+	let afterDoubleDash = false;
+	for (let i = 0; i < tokens.length; i++) {
+		const tok = tokens[i];
+		// Stop before shell redirections (e.g. 2>&1, > out.log, *>&1) so they are never treated as test filters.
+		if (/^(?:(?:\d+|\*)[<>]|&>|[<>])/.test(tok)) break;
+		if (!afterDoubleDash && tok === "--") {
+			afterDoubleDash = true;
+			continue;
+		}
+		if (afterDoubleDash) {
+			if (tok.startsWith("-")) {
+				if (!tok.includes("=") && TEST_BIN_VALUE_FLAGS.has(tok)) i += 1;
+				continue;
+			}
+			hasTestFilter = true;
+			continue;
+		}
+		if (tok === "-p" || tok === "--package" || tok === "--test" || tok === "--example") {
+			hasScopedPkgOrTarget = true;
+			i += 1;
+			continue;
+		}
+		if (/^(?:-p.+|(?:--package|--test|--example)=.+)/.test(tok)) {
+			hasScopedPkgOrTarget = true;
+			continue;
+		}
+		if (tok.startsWith("-")) {
+			if (!tok.includes("=") && VALUE_FLAGS.has(tok)) i += 1;
+			continue;
+		}
+		hasTestFilter = true;
+	}
+	return hasScopedPkgOrTarget || hasTestFilter;
+}
+
 function buildRunQuietTimeoutHint(command, effTimeout, totalLines, cleanLines) {
 	const secs = Math.round(effTimeout / 1000);
 	const cmd = String(command || "");
-	const isCargoTest = /\bcargo\s+test\b/i.test(cmd);
-	const isScopedCargoTest = /(?:^|\s)(?:-p|--package|--test|--bin|--lib|--example)\b/.test(cmd);
-	if (isCargoTest && (/\s--workspace\b/.test(cmd) || !isScopedCargoTest)) {
+	const isCargoTest = /\bcargo\s+(?:\+\S+\s+)?test\b/i.test(cmd);
+	if (isCargoTest && !isNarrowCargoTest(cmd)) {
 		return `Timed out at ${secs}s on full/unfiltered cargo test — narrow scope (e.g. cargo test -p <crate> <test_filter>) or use run_command for full workspace/cold runs`;
 	}
 	if (/\bcargo\s+build\b[^\n]*--release\b|\btauri\s+build\b/i.test(cmd)) {
@@ -2108,7 +2161,7 @@ export async function execRunQuiet(
 		!findGitBash();
 	const runner = usePwsh ? execPwsh : execBash;
 	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env, partialOnTimeout: true }, signal);
-	const combined = [res.stdout, res.stderr].filter(Boolean).join("\n").replace(/\r\n/g, "\n");
+	const combined = stripAnsi([res.stdout, res.stderr].filter(Boolean).join("\n")).replace(/\r\n/g, "\n");
 	const allLines = combined.split("\n").filter((l) => l.trim() !== "");
 	const clean = allLines.filter((l) => !NOISE_BUILD_LINE_RX.test(l));
 	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
@@ -2144,7 +2197,7 @@ export async function execRunQuiet(
 	const tail = tailSource.slice(-Math.min(15, cap)).map((l) => l.slice(0, 260));
 	return {
 		ok: false,
-		...(res.timedOut ? { timedOut: true } : {}),
+		...(res.timedOut ? { timedOut: true, hint: buildRunQuietTimeoutHint(command, effTimeout, allLines.length, clean.length) } : {}),
 		exitCode: res.exitCode,
 		shellUsed: usePwsh ? "pwsh" : "bash",
 		wallMs: res.wallMs,
@@ -2152,7 +2205,6 @@ export async function execRunQuiet(
 		errors: picked.length > 0 ? picked : tail,
 		tail: picked.length > 0 ? tail.slice(-8) : [],
 		...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
-		...(res.timedOut ? { hint: buildRunQuietTimeoutHint(command, effTimeout, allLines.length, clean.length) } : {}),
 	};
 }
 
@@ -2536,7 +2588,7 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 			name: "runQuiet",
 			namespace: "shell",
 			description: "Run a 10-165s build/test command (cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash selection, stripping compile noise.",
-			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }, opts?: { cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }): Promise<{ ok: boolean; exitCode: number; shellUsed: string; wallMs: number; totalLines: number; summary?: string[]; errors?: string[]; tail?: string[] }>",
+			signature: "(commandOrArgs: string | { command: string; cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }, opts?: { cwd?: string; timeoutMs?: number; maxLines?: number; shell?: 'auto'|'pwsh'|'bash' }): Promise<{ ok: boolean; timedOut?: boolean; hint?: string; exitCode: number; shellUsed: string; wallMs: number; totalLines: number; summary?: string[]; errors?: string[]; tail?: string[]; fullOutputPath?: string }>",
 			inputSchema: {
 				type: "object",
 				properties: {

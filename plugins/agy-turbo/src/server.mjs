@@ -14,18 +14,17 @@ import { ToolSearchEngine } from "./search.mjs";
 import { buildLocalTools, execRunQuiet } from "./tools-local.mjs";
 
 const EXECUTE_DESCRIPTION = [
-	"Run multi-step JavaScript inside a sandboxed Pi 1.0 QuickJS WASM VM with Claude Code `$` shell and file ergonomics.",
-	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences).",
-	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `run_command` for >170s).',
-	"Batch >=3 file/snippet reads (`read`, `readJson`, `grep`) in one call instead of dripping `read_file` across turns.",
-	"Globals: `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
+	"USE INSTEAD OF chains of batch_search -> read_file -> batch_search: one call can grep, read N slices, astOutline/astExtract, and summarize in a single turn (replaces 3-20 round-trips and keeps raw dumps out of context).",
+	'Quick recipe: `const g = await grep("pat", { path: "src", limit: 60 }); const slices = await Promise.all(g.files.slice(0, 6).map(async f => [f, await read(f, { startLine: 1, endLine: 120 })])); return { hits: g.matches.slice(0, 30), slices };` (or `astExtract(file, ["sym"])` / `astOutline(file, { view: "signatures" })`).',
+	"Globals (all async — always await): `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
 	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
 	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
-	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), distill(data, opts?), bash(cmd, opts?), pwsh(cmd, opts?), python(code, opts?)/py(...),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), distill(data, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
 	"tools.<name>(args), ALL_TOOLS, searchTools(q, opts?), describeTool(name), describeNamespace(ns),",
 	"text(val), image(val), console.*, exit(), store(k, v)/load(k),",
 	"mcp.{listServers,connect,disconnect,call,listResources,readResource}.",
-	"All file/shell/mcp globals are async (always await). Only text()/console.* or returned output reaches context.",
+	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences) executed in a sandboxed Pi 1.0 QuickJS WASM VM.",
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `run_command` for >170s). Only text()/console.* or returned output reaches context.',
 ].join(" ");
 
 const SEARCH_DESCRIPTION = [

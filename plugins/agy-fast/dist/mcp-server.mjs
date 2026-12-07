@@ -241,7 +241,7 @@ function decodeProcessOutput(buf, truncated = false, fallbackEncoding) {
     return parts.join("");
   }
 }
-var MCP_CALL_BUDGET_SEC = 150;
+var MCP_CALL_BUDGET_SEC = 165;
 function killChildTree(pid, detached) {
   if (!pid) return null;
   if (process.platform === "win32") {
@@ -3313,13 +3313,14 @@ function hasOverlappingMatch(content, target, offset, limitEnd) {
   const next = content.indexOf(target, offset + 1);
   return next !== -1 && next + target.length <= limitEnd;
 }
-function planHunksForContent(normalizedContent, hunks, displayPath) {
+function planHunksForContent(normalizedContent, hunks, displayPath, options = {}) {
+  const hunkBestEffort = Boolean(options?.hunkBestEffort);
   const lineStarts = computeLineStarts(normalizedContent);
   if (normalizedContent.length > 0 && lineStarts.at(-1) === normalizedContent.length) {
     lineStarts.pop();
   }
   const spans = [];
-  const shiftedHunks = [];
+  const shiftedEntries = [];
   const errors = [];
   let cachedFileLines = null;
   let cachedTrimmedFileLines = null;
@@ -3420,7 +3421,7 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
                 uniqueOffset,
                 normTarget.length
               );
-              shiftedHunks.push(`L${fromLabel}->${toLabel}`);
+              shiftedEntries.push({ hunkIndex: idx, label: `L${fromLabel}->${toLabel}` });
               spans.push({
                 start: uniqueOffset,
                 end: uniqueOffset + normTarget.length,
@@ -3544,38 +3545,84 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
       });
     }
   }
-  if (errors.length > 0) {
+  if (!hunkBestEffort && errors.length > 0) {
     return {
       newNormalized: normalizedContent,
       appliedMatches: 0,
+      appliedHunks: 0,
+      totalHunks: hunks.length,
+      spans: [],
+      shiftedHunks: [],
+      errors
+    };
+  }
+  if (spans.length === 0) {
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      appliedHunks: 0,
+      totalHunks: hunks.length,
       spans: [],
       shiftedHunks: [],
       errors
     };
   }
   spans.sort((a, b) => a.start - b.start || a.end - b.end);
+  const overlappingHunkIndices = /* @__PURE__ */ new Set();
+  const reportedOverlapPairs = /* @__PURE__ */ new Set();
+  const overlapErrors = [];
+  let maxEndSpan = spans[0];
   for (let i = 1; i < spans.length; i++) {
-    const prev = spans[i - 1];
     const curr = spans[i];
-    if (curr.start < prev.end) {
-      const line = offsetToLine(lineStarts, curr.start);
-      errors.push(
-        `${displayPath}: hunk #${prev.hunkIndex + 1} and hunk #${curr.hunkIndex + 1} overlap near line ${line}. Combine them into one hunk using the current file text as the target.`
-      );
+    if (curr.start < maxEndSpan.end) {
+      const a = Math.min(maxEndSpan.hunkIndex, curr.hunkIndex);
+      const b = Math.max(maxEndSpan.hunkIndex, curr.hunkIndex);
+      const pairKey = `${a}:${b}`;
+      if (!reportedOverlapPairs.has(pairKey)) {
+        reportedOverlapPairs.add(pairKey);
+        const line = offsetToLine(lineStarts, curr.start);
+        overlapErrors.push(
+          `${displayPath}: hunk #${a + 1} and hunk #${b + 1} overlap near line ${line}. Combine them into one hunk using the current file text as the target.`
+        );
+      }
+      overlappingHunkIndices.add(maxEndSpan.hunkIndex);
+      overlappingHunkIndices.add(curr.hunkIndex);
+    }
+    if (curr.end > maxEndSpan.end) {
+      maxEndSpan = curr;
     }
   }
-  if (errors.length > 0) {
+  if (overlapErrors.length > 0) {
+    errors.push(...overlapErrors);
+  }
+  if (!hunkBestEffort && errors.length > 0) {
     return {
       newNormalized: normalizedContent,
       appliedMatches: 0,
+      appliedHunks: 0,
+      totalHunks: hunks.length,
       spans: [],
       shiftedHunks: [],
       errors
     };
   }
+  const activeSpans = hunkBestEffort && overlappingHunkIndices.size > 0 ? spans.filter((s) => !overlappingHunkIndices.has(s.hunkIndex)) : spans;
+  if (activeSpans.length === 0) {
+    return {
+      newNormalized: normalizedContent,
+      appliedMatches: 0,
+      appliedHunks: 0,
+      totalHunks: hunks.length,
+      spans: [],
+      shiftedHunks: [],
+      errors
+    };
+  }
+  const activeHunkSet = /* @__PURE__ */ new Set(activeSpans.map((s) => s.hunkIndex));
+  const activeShiftedHunks = shiftedEntries.filter((e) => activeHunkSet.has(e.hunkIndex)).map((e) => e.label);
   const pieces = [];
   let cursor = 0;
-  for (const span of spans) {
+  for (const span of activeSpans) {
     pieces.push(normalizedContent.slice(cursor, span.start));
     pieces.push(span.replacement);
     cursor = span.end;
@@ -3583,10 +3630,12 @@ function planHunksForContent(normalizedContent, hunks, displayPath) {
   pieces.push(normalizedContent.slice(cursor));
   return {
     newNormalized: pieces.join(""),
-    appliedMatches: spans.length,
-    spans,
-    shiftedHunks,
-    errors: []
+    appliedMatches: activeSpans.length,
+    appliedHunks: activeHunkSet.size,
+    totalHunks: hunks.length,
+    spans: activeSpans,
+    shiftedHunks: activeShiftedHunks,
+    errors
   };
 }
 function buildNormToRawOffsetMap(rawContent, normLength) {
@@ -4039,13 +4088,13 @@ ${summaryLines.join("\n")}`;
   return Buffer.byteLength(minimal, "utf8") <= maxBytes ? minimal : truncateWithByteNotice(minimal, maxBytes);
 }
 function formatBestEffortPartialResult(params) {
-  const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes } = params;
-  const failedHeading = dryRun ? "Failed (correct these files and retry the full dry run):" : "Failed (retry all intended edits for these failed files; skip applied files):";
+  const { partialHeader, errors, summaryLines, noOpCount, dryRun, verifySkipped, maxBytes, hasPartialHunkFiles } = params;
+  const failedHeading = dryRun ? "Failed (correct these files/hunks and retry the full dry run):" : hasPartialHunkFiles ? "Failed (retry ONLY the failed hunk(s)/file(s) below; skip already-applied hunks/files):" : "Failed (retry all intended edits for these failed files; skip applied files):";
   const failedFull = `${failedHeading}
 - ${errors.join("\n- ")}`;
   const appliedFull = `Applied:
 ${summaryLines.join("\n")}`;
-  const verifyNote = verifySkipped ? "Verify skipped because failed file(s) remain; fix only the failed file(s) and re-run verify." : "";
+  const verifyNote = verifySkipped ? hasPartialHunkFiles ? "Verify skipped because failed hunk(s)/file(s) remain; fix only the failed hunk(s)/file(s) and re-run verify." : "Verify skipped because failed file(s) remain; fix only the failed file(s) and re-run verify." : "";
   const joinSections = (failedText, appliedText) => {
     const parts = [partialHeader, failedText, appliedText];
     if (verifyNote) parts.push(verifyNote);
@@ -4714,6 +4763,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       isError: true
     };
   }
+  const hunkBestEffort = input.hunkBestEffort === true;
   const plans = [];
   for (const item of mergedByPath.values()) {
     if (item.create !== void 0) {
@@ -4846,10 +4896,12 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       continue;
     }
     const normalizedOriginal = fileData.rawContent.replace(/\r\n/g, "\n");
-    const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath);
+    const planned = planHunksForContent(normalizedOriginal, item.hunks, item.relPath, { hunkBestEffort });
     if (planned.errors.length > 0) {
       errors.push(...planned.errors);
-      continue;
+      if (!hunkBestEffort || planned.spans.length === 0) {
+        continue;
+      }
     }
     const normalizedUnchanged = planned.newNormalized === normalizedOriginal;
     let newContent = "";
@@ -4882,13 +4934,15 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
       lineDelta,
       created: false,
       isNoOp,
+      ...planned.errors.length > 0 ? { partialHunks: { appliedHunks: planned.appliedHunks, totalHunks: planned.totalHunks } } : {},
       ...planned.shiftedHunks.length > 0 ? { shiftedHunks: planned.shiftedHunks } : {},
       diffText
     });
   }
   const bestEffort = Boolean(input.bestEffort);
-  if (errors.length > 0 && (!bestEffort || plans.length === 0)) {
-    const heading = bestEffort ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
+  const allowPartial = bestEffort || hunkBestEffort;
+  if (errors.length > 0 && (!allowPartial || plans.length === 0)) {
+    const heading = allowPartial ? "Edit aborted (0 files modified):" : "Atomic edit aborted (0 files modified):";
     const prefix = `${heading}
 Retry the full corrected batch.`;
     const hasSchemaTypeError = errors.some(
@@ -4924,21 +4978,37 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
     }
   }
   const summaryLines = plans.map((p) => {
+    const partialNote = p.partialHunks ? `, ${p.partialHunks.appliedHunks}/${p.partialHunks.totalHunks} hunks` : "";
+    const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
     if (p.isNoOp) {
-      return `- ${p.relPath}: unchanged (no-op: replacement identical to target)`;
+      return `- ${p.relPath}: unchanged (no-op: replacement identical to target${partialNote}${shiftedNote})`;
     }
     const deltaStr = p.lineDelta >= 0 ? `+${p.lineDelta}` : `${p.lineDelta}`;
-    const shiftedNote = p.shiftedHunks && p.shiftedHunks.length > 0 ? `; auto-shifted ${p.shiftedHunks.join(", ")}` : "";
-    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${shiftedNote})`;
+    const action = p.created ? "created" : `updated (${p.hunkCount} match${p.hunkCount === 1 ? "" : "es"}${partialNote}${shiftedNote})`;
     return `- ${p.relPath}: ${action}, lines ${deltaStr}`;
   });
   const noOpCount = plans.filter((p) => p.isNoOp).length;
   const writtenCount = plans.length - noOpCount;
-  if (bestEffort && errors.length > 0) {
+  if (allowPartial && errors.length > 0) {
     const totalFiles = mergedByPath.size;
-    const failedFileCount = Math.max(1, totalFiles - plans.length);
+    const partialHunkFiles = plans.filter((p) => p.partialHunks).length;
+    const skippedHunkCount = plans.reduce((sum, p) => sum + (p.partialHunks ? p.partialHunks.totalHunks - p.partialHunks.appliedHunks : 0), 0);
+    const failedFileCount = Math.max(0, totalFiles - plans.length);
     const unchangedSuffix = noOpCount > 0 ? `, ${noOpCount} unchanged` : "";
-    const partialHeader = input.dryRun ? `Partial dry-run (${plans.length}/${totalFiles} file(s) valid; ${failedFileCount} file(s) failed):` : `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${failedFileCount} file(s) failed \u2014 do NOT re-send applied files):`;
+    let partialHeader;
+    if (partialHunkFiles > 0) {
+      if (input.dryRun) {
+        partialHeader = `Partial dry-run (${plans.length}/${totalFiles} file(s) with valid hunks; ${errors.length} failed hunk/file error(s)):`;
+      } else if (failedFileCount > 0) {
+        partialHeader = `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${partialHunkFiles} partial file(s), ${failedFileCount} failed file(s) \u2014 retry ONLY failed hunks/files):`;
+      } else {
+        const shownSkippedHunks = skippedHunkCount > 0 ? skippedHunkCount : errors.length;
+        partialHeader = `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${shownSkippedHunks} failed hunk(s) skipped \u2014 retry ONLY failed hunks):`;
+      }
+    } else {
+      const shownFailedFiles = Math.max(1, failedFileCount);
+      partialHeader = input.dryRun ? `Partial dry-run (${plans.length}/${totalFiles} file(s) valid; ${shownFailedFiles} file(s) failed):` : `Partial edit applied (${writtenCount}/${totalFiles} file(s) written${unchangedSuffix}; ${shownFailedFiles} file(s) failed \u2014 do NOT re-send applied files):`;
+    }
     return {
       text: formatBestEffortPartialResult({
         partialHeader,
@@ -4947,6 +5017,7 @@ Example: ${TOOL_VALIDATION_EXAMPLES.apply_edits}`;
         noOpCount,
         dryRun: Boolean(input.dryRun),
         verifySkipped: Boolean(!input.dryRun && validatedVerify),
+        hasPartialHunkFiles: partialHunkFiles > 0,
         maxBytes: DEFAULT_INLINE_MAX_BYTES
       }),
       isError: true
@@ -11222,7 +11293,7 @@ function formatCliUsage() {
     "                          [--context <0..10>] [--max-results <N>] [-i|--ignore-case] [--multiline]",
     "                          (modifiers before a query scope only to that query; trailing modifiers apply to all)",
     "  check   | run_checks    <cmd...> [--compact|--full] [--concurrency <N>] [--timeout <sec>] (defaults to --compact)",
-    "  edit    | apply_edits   [--best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
+    "  edit    | apply_edits   [--best-effort] [--hunk-best-effort] [--dry-run] [--diff] [--verify <cmd>] --from-file <edits.json> | --json '<json>' | --stdin",
     "",
     "JSON input (works for every command using the exact MCP tool schema):",
     "  --json '<json>'         Pass tool arguments JSON object (or shorthand array) inline",
@@ -11438,7 +11509,7 @@ var VALID_FLAGS_HINT = {
   batch_search: "--cwd --text -t --regex -r --glob -g --fuzzy -f --git --pattern --query -q --type --path --paths -p --file-type --glob-filter --output-mode --sort-by --context -C --max-results -i --ignore-case --multiline --max-chars --json --file --from-file --stdin",
   quick_outline: "--cwd --max-chars --json --file --from-file --stdin",
   read_slices: "--cwd --outline -o --max-chars --json --file --from-file --stdin",
-  apply_edits: "--cwd --best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
+  apply_edits: "--cwd --best-effort --hunk-best-effort --dry-run --diff --verify --verify-timeout --max-verify-chars --max-chars --json --file --from-file --stdin",
   run_checks: "--cwd --compact --full --output-mode --concurrency --timeout --max-chars --json --file --from-file --stdin"
 };
 function parseToolFlags(tool, rawArgs) {
@@ -11648,6 +11719,10 @@ function parseToolFlags(tool, rawArgs) {
     } else if (tool === "apply_edits") {
       if (arg === "--best-effort") {
         opts.bestEffort = true;
+        continue;
+      }
+      if (arg === "--hunk-best-effort") {
+        opts.hunkBestEffort = true;
         continue;
       }
       if (arg === "--dry-run") {
@@ -11912,6 +11987,7 @@ async function runAgyFastCli(argv, io = {}) {
       ...jsonInput,
       cwd: effectiveCwd,
       ...opts.bestEffort !== void 0 ? { bestEffort: opts.bestEffort } : {},
+      ...opts.hunkBestEffort !== void 0 ? { hunkBestEffort: opts.hunkBestEffort } : {},
       ...opts.dryRun !== void 0 ? { dryRun: opts.dryRun } : {},
       ...opts.diff !== void 0 ? { diff: opts.diff } : {},
       ...opts.verify !== void 0 ? { verify: opts.verify } : {},
@@ -13369,7 +13445,7 @@ function buildApplyEditsToolDefinition(compat) {
       required: ["path"]
     }
   };
-  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
+  const baseDesc = `Atomic multi-file edits. One edits entry per file; copy exact current target text. Omit line bounds for a unique target; 1-based bounds. bestEffort writes valid files per file; hunkBestEffort writes valid hunks per file. dryRun validates only. verify cmd in cwd after writes (60s/4000 chars, ${MCP_CALL_BUDGET_SEC}s max). diff shows +-2 lines. 8800B UTF-8 max. Absolute cwd if no roots/list (Desktop 2.0 Hub).`;
   return {
     name: "apply_edits",
     description: preferStringEdits ? baseDesc : `${baseDesc} Use create XOR hunks; overwrite replaces files; replaceAll covers scope.`,
@@ -13380,6 +13456,7 @@ function buildApplyEditsToolDefinition(compat) {
         edits: editsSchema,
         dryRun: { type: "boolean" },
         bestEffort: { type: "boolean" },
+        hunkBestEffort: { type: "boolean" },
         diff: { type: "boolean" },
         verify: { type: "string" },
         verifyTimeoutSec: {
