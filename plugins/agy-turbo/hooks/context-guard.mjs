@@ -211,11 +211,11 @@ function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapM
 			en: `model switch (${switchFromModel} -> ${switchToModel})`,
 		};
 	}
-	if (gapMs >= 300_000) {
-		const mins = Math.max(5, Math.round(gapMs / 60_000));
+	if (gapMs >= 120_000) {
+		const mins = Math.max(2, Math.round(gapMs / 60_000));
 		return {
-			ru: `пауза ~${mins} мин (TTL кэша >5 мин)`,
-			en: `idle gap ~${mins}m (>5m cache TTL)`,
+			ru: `возможная пауза ~${mins} мин / истечение TTL кэша`,
+			en: `possible idle gap ~${mins}m / cache TTL eviction`,
 		};
 	}
 	if (sawPlanMode) {
@@ -388,27 +388,34 @@ async function main() {
 				: 0;
 	const prevPlannerMs =
 		Number(prev.lastPlannerMs) || (recent.previous?.createdMs ? recent.previous.createdMs : 0);
-	const prevModel = typeof prev.model === "string" ? prev.model : recent.previous?.model || "";
-	const normPrevModel = normalizeModelName(prevModel);
+	const prevObservedModel =
+		typeof prev.observedModel === "string"
+			? prev.observedModel
+			: typeof prev.model === "string"
+				? prev.model
+				: recent.previous?.model || "";
+	const normPrevObservedModel = normalizeModelName(prevObservedModel);
 	const normUsageModel = normalizeModelName(usage.model);
 	const normPayloadModel = normalizeModelName(payload?.modelName);
+	const sameKnownModel = Boolean(normPrevObservedModel && normUsageModel && normPrevObservedModel === normUsageModel);
 	const wasCompacted =
+		sameKnownModel &&
 		prevTotalCtx > 0 &&
 		prevTotalCtx - usage.totalCtx > 5000 &&
 		(prevTotalCtx - usage.totalCtx) / prevTotalCtx >= 0.25;
 
 	const proactiveSwitch =
 		Boolean(normPayloadModel && normUsageModel && normPayloadModel !== normUsageModel) &&
-		normPayloadModel !== normPrevModel &&
+		normPayloadModel !== normalizeModelName(prev.requestedModel) &&
 		usage.totalCtx >= 80_000;
 	const reactiveSwitch =
 		!normPayloadModel &&
-		Boolean(normPrevModel && normUsageModel && normPrevModel !== normUsageModel) &&
+		Boolean(normPrevObservedModel && normUsageModel && normPrevObservedModel !== normUsageModel) &&
 		usage.totalCtx >= 80_000;
 	const modelSwitched = proactiveSwitch || reactiveSwitch;
-	const switchFromModel = proactiveSwitch ? usage.model : prevModel;
+	const switchFromModel = proactiveSwitch ? usage.model : prevObservedModel;
 	const switchToModel = proactiveSwitch ? String(payload.modelName).trim() : usage.model;
-	const effectiveModel = normPayloadModel || normUsageModel || normPrevModel;
+	const observedModel = normUsageModel || normPrevObservedModel;
 
 	const prevLevel = wasCompacted ? 0 : Number(prev.level) || 0;
 	const prevCollapseStep = Number.isFinite(Number(prev.lastCollapseStep)) ? Number(prev.lastCollapseStep) : -999;
@@ -448,7 +455,9 @@ async function main() {
 	const repeatedHeavyCollapse = countedCollapse && nextHeavyCollapses.length >= 3;
 
 	const nextLevel = wasCompacted ? targetLevel : Math.max(prevLevel, targetLevel);
-	const nextKvReminderSent = Boolean(prev.kvReminderSent || fireKvReminder || modelSwitched || countedCollapse);
+	const nextKvReminderSent = wasCompacted
+		? false
+		: Boolean(prev.kvReminderSent || fireKvReminder || modelSwitched || countedCollapse);
 	const nextLastDropKey = fireSharpDrop ? usage.key : prev.lastDropKey;
 	const nextDripNudgeStep = fireDripNudge ? initialNumSteps : prev.dripNudgeStep;
 	const nextDripNudgeCount = fireDripNudge ? prevDripNudgeCount + 1 : prevDripNudgeCount;
@@ -456,7 +465,9 @@ async function main() {
 		level: nextLevel,
 		totalCtx: usage.totalCtx,
 		cacheReadTokens: usage.cacheReadTokens,
-		model: effectiveModel,
+		model: observedModel,
+		observedModel,
+		...(normPayloadModel ? { requestedModel: normPayloadModel } : {}),
 		lastPlannerMs: usage.createdMs || prevPlannerMs || 0,
 		kvReminderSent: nextKvReminderSent,
 		...(nextLastDropKey ? { lastDropKey: nextLastDropKey } : {}),
@@ -473,7 +484,8 @@ async function main() {
 		prev.level !== nextState.level ||
 		prev.totalCtx !== nextState.totalCtx ||
 		prev.cacheReadTokens !== nextState.cacheReadTokens ||
-		normPrevModel !== effectiveModel ||
+		normPrevObservedModel !== observedModel ||
+		(prev.requestedModel || "") !== (nextState.requestedModel || "") ||
 		prev.kvReminderSent !== nextState.kvReminderSent ||
 		prev.lastDropKey !== nextState.lastDropKey ||
 		prev.lastCollapseStep !== nextState.lastCollapseStep ||

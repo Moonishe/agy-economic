@@ -14,7 +14,6 @@ const VALID_QUERY_KEYS = new Set([
 	"contextLines",
 	"maxResults",
 ]);
-const REGEX_META_RE = /[\\^$.*+?()[\]{}|]/;
 
 function parseNumeric(val) {
 	if (typeof val === "number" && Number.isFinite(val)) {
@@ -57,13 +56,14 @@ function normalizeQuery(q) {
 		}
 	}
 
-	// Repair outputMode value accidentally placed into type (seen: type="files_with_matches")
+	// Reject outputMode value placed into type instead of guessing regex vs text
 	if (typeof next.type === "string" && !VALID_TYPES.has(next.type) && VALID_OUTPUT_MODES.has(next.type)) {
-		if (next.outputMode === undefined) {
-			next.outputMode = next.type;
-		}
-		next.type = typeof next.pattern === "string" && REGEX_META_RE.test(next.pattern) ? "regex" : "text";
-		changed = true;
+		return {
+			item: next,
+			changed: false,
+			unknownKeys: [],
+			invalidTypeMsg: `'${next.type}' is an outputMode value; specify type explicitly (text|regex|glob|fuzzy|git).`,
+		};
 	}
 
 	// Repair invalid outputMode synonyms (e.g. "glob"/"files"/"paths" or "lines"/"matches"/"text"/"regex")
@@ -125,6 +125,15 @@ async function main() {
 			process.stdout.write(ALLOW_JSON);
 			return;
 		}
+		if (args.queries.length === 0) {
+			process.stdout.write(
+				`${JSON.stringify({
+					decision: "deny",
+					reason: "Invalid batch_search args: `queries` must be a non-empty array.",
+				})}\n`,
+			);
+			return;
+		}
 
 		const overwrite = {};
 		const parsedMaxChars = parseNumeric(args.maxChars);
@@ -137,12 +146,24 @@ async function main() {
 
 		let anyQueryChanged = false;
 		const unknownFound = [];
+		const invalidTypeMsgs = [];
 		const fixedQueries = args.queries.map((q) => {
 			const res = normalizeQuery(q);
 			if (res.unknownKeys.length > 0) unknownFound.push(...res.unknownKeys);
+			if (res.invalidTypeMsg) invalidTypeMsgs.push(res.invalidTypeMsg);
 			if (res.changed) anyQueryChanged = true;
 			return res.item;
 		});
+
+		if (invalidTypeMsgs.length > 0) {
+			process.stdout.write(
+				`${JSON.stringify({
+					decision: "deny",
+					reason: `Invalid batch_search query: ${invalidTypeMsgs[0]}`,
+				})}\n`,
+			);
+			return;
+		}
 
 		if (unknownFound.length > 0) {
 			const uniq = [...new Set(unknownFound)];

@@ -85,8 +85,9 @@ function countLinesUpTo(filepath, stopAtLines) {
 		let totalBytes = 0;
 		let lastByte = 0;
 		let firstChunk = true;
+		const maxScanBytes = 2 * 1024 * 1024;
 
-		while (true) {
+		while (totalBytes < maxScanBytes) {
 			const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
 			if (bytesRead <= 0) break;
 			if (firstChunk) {
@@ -107,7 +108,7 @@ function countLinesUpTo(filepath, stopAtLines) {
 		}
 
 		const totalLines = totalBytes === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
-		return { totalLines, reachedLimit: false };
+		return { totalLines, reachedLimit: totalBytes >= maxScanBytes };
 	} catch {
 		return { totalLines: 0, reachedLimit: false };
 	} finally {
@@ -184,8 +185,9 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 		let totalBytes = 0;
 		let lastByte = 0;
 		let firstChunk = true;
+		const maxScanBytes = 2 * 1024 * 1024;
 
-		while (true) {
+		while (totalBytes < maxScanBytes) {
 			const bytesRead = fs.readSync(fd, buf, 0, buf.length, null);
 			if (bytesRead <= 0) break;
 			if (firstChunk) {
@@ -203,12 +205,13 @@ function computeCapEndLine(filepath, { capLines, triggerLines, minBytes, denseBy
 			}
 		}
 
+		if (totalBytes >= maxScanBytes) return capLines;
 		const totalLines = totalBytes === 0 ? 0 : lastByte === 10 ? newlines : newlines + 1;
 		if (totalLines >= triggerLines) return capLines;
 
-		if (stat.size > denseBytes && totalLines >= 5) {
+		if (stat.size > denseBytes) {
 			const scaled = Math.floor(totalLines * (minBytes / stat.size));
-			return Math.max(10, Math.min(capLines, scaled));
+			return Math.max(1, Math.min(capLines, scaled));
 		}
 		return 0;
 	} catch {
@@ -256,10 +259,6 @@ async function main() {
 			return;
 		}
 
-		if (isSet(args.ByteOffset)) {
-			process.stdout.write(ALLOW_JSON);
-			return;
-		}
 		if (isSet(args.StartLine) || isSet(args.EndLine)) {
 			const s = Math.max(1, Number.parseInt(String(args.StartLine ?? 1), 10) || 1);
 			const e = Number.parseInt(String(args.EndLine ?? 0), 10) || 0;

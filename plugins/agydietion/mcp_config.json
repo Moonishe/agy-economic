@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "agydietion": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+      ],
+      "tools": {
+        "diet_audit": {
+          "eager": false
+        },
+        "snapshot_list": {
+          "eager": false
+        },
+        "snapshot_undo": {
+          "eager": false
+        },
+        "scratchpad": {
+          "eager": false
+        }
+      }
+    }
+  }
+}

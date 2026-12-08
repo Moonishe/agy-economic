@@ -1,4 +1,46 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
-  <rect x="14" y="14" width="100" height="100" rx="24" fill="#141418" stroke="#FFC799" stroke-width="6"/>
-  <path d="M68 28L38 68H62L56 100L90 58H66L68 28Z" fill="#FFC799"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- High-contrast rounded badge with ~10% outer margin -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#14141C" stroke="#FF9F1C" stroke-width="5"/>
+
+  <!-- Speed lines -->
+  <line x1="20" y1="32" x2="40" y2="32" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
+  <line x1="24" y1="42" x2="36" y2="42" stroke="#FACC15" stroke-width="3" stroke-linecap="round"/>
+  <line x1="20" y1="98" x2="46" y2="98" stroke="#38BDF8" stroke-width="3.5" stroke-linecap="round"/>
+
+  <!-- Nitro rocket flame shooting left -->
+  <path d="M40 66 L19 59 L27 70 L17 76 L29 80 L22 89 L42 82 Z" fill="#FF3B30"/>
+  <path d="M41 69 L26 65 L32 72 L25 76 L34 79 L42 78 Z" fill="#FACC15"/>
+  <rect x="35" y="66" width="9" height="16" rx="3" fill="#94A3B8" stroke="#0F172A" stroke-width="2.5"/>
+
+  <!-- Snail body (slimy neon yellow-amber) -->
+  <path d="M38 89 C46 92 78 92 94 87 C104 84 108 72 103 60 C100 53 92 52 87 57 C83 61 84 72 78 76 L42 78 C36 78 34 87 38 89 Z" fill="#FDE047" stroke="#0F172A" stroke-width="3.5" stroke-linejoin="round"/>
+
+  <!-- Eye stalks -->
+  <line x1="94" y1="54" x2="91" y2="41" stroke="#FDE047" stroke-width="4" stroke-linecap="round"/>
+  <line x1="101" y1="55" x2="104" y2="43" stroke="#FDE047" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="91" cy="39" r="4.5" fill="#F8FAFC" stroke="#0F172A" stroke-width="2.5"/>
+  <circle cx="104" cy="41" r="4.5" fill="#F8FAFC" stroke="#0F172A" stroke-width="2.5"/>
+  <circle cx="92" cy="39" r="1.8" fill="#0F172A"/>
+  <circle cx="105" cy="41" r="1.8" fill="#0F172A"/>
+
+  <!-- Turbocharger shell -->
+  <circle cx="62" cy="61" r="24" fill="#FF9F1C" stroke="#0F172A" stroke-width="4"/>
+  <path d="M62 43 A18 18 0 1 1 45 64 A13 13 0 1 1 68 69 A8 8 0 1 1 58 55" fill="none" stroke="#14141C" stroke-width="4" stroke-linecap="round"/>
+  <!-- Electric lightning bolt on shell -->
+  <path d="M65 44 L55 61 H63 L59 76 L72 58 H64 Z" fill="#38BDF8" stroke="#0F172A" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- 8-bit "DEAL WITH IT" pixel sunglasses -->
+  <g fill="#09090B">
+    <rect x="82" y="57" width="28" height="4"/>
+    <rect x="84" y="61" width="11" height="7"/>
+    <rect x="97" y="61" width="11" height="7"/>
+    <rect x="86" y="68" width="7" height="2"/>
+    <rect x="99" y="68" width="7" height="2"/>
+  </g>
+  <!-- Pixel white glints -->
+  <rect x="86" y="62" width="3" height="2.5" fill="#FFFFFF"/>
+  <rect x="99" y="62" width="3" height="2.5" fill="#FFFFFF"/>
+
+  <!-- Smug turbo grin -->
+  <path d="M90 77 Q97 82 103 75" fill="none" stroke="#0F172A" stroke-width="3" stroke-linecap="round"/>
 </svg>

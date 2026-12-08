@@ -13,7 +13,7 @@
           "eager": true
         },
         "read_slices": {
-          "eager": true
+          "eager": false
         },
         "quick_outline": {
           "eager": true

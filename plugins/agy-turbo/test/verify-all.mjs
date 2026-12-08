@@ -707,8 +707,6 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 							maxChars: 20000,
 							queries: [
 								{ type: "text", pattern: "foo", contextLines: "25", maxResults: 500 },
-								{ type: "files_with_matches", pattern: "bar" },
-								{ type: "files_with_matches", pattern: "foo|bar" },
 								{ type: "glob", pattern: "**/*.ts", outputMode: "paths" },
 								{ type: "text", pattern: "baz", outputMode: "lines" },
 							],
@@ -721,12 +719,34 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.equal(bg1.overwrite.maxChars, 8800);
 		assert.equal(bg1.overwrite.queries[0].contextLines, 10);
 		assert.equal(bg1.overwrite.queries[0].maxResults, 200);
-		assert.equal(bg1.overwrite.queries[1].type, "text");
 		assert.equal(bg1.overwrite.queries[1].outputMode, "files_with_matches");
-		assert.equal(bg1.overwrite.queries[2].type, "regex");
-		assert.equal(bg1.overwrite.queries[2].outputMode, "files_with_matches");
-		assert.equal(bg1.overwrite.queries[3].outputMode, "files_with_matches");
-		assert.equal(bg1.overwrite.queries[4].outputMode, "content");
+		assert.equal(bg1.overwrite.queries[2].outputMode, "content");
+
+		// Reject outputMode placed in `type` (no silent regex/text guessing) and empty queries
+		const bgBadType = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: { queries: [{ type: "files_with_matches", pattern: "foo|bar" }] },
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(bgBadType.decision, "deny");
+		assert.match(bgBadType.reason, /outputMode/i);
+
+		const bgEmpty = JSON.parse(
+			runBatchGuard(
+				JSON.stringify({
+					toolCall: {
+						name: "mcp_agy-fast_fast_batch_search",
+						args: { queries: [] },
+					},
+				}),
+			).stdout,
+		);
+		assert.equal(bgEmpty.decision, "deny");
 
 		// Unknown query key (path2) and top-level pattern -> deny with clear schema hint
 		const bgUnknownKey = JSON.parse(

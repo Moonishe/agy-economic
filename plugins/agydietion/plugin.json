@@ -1,0 +1,12 @@
+{
+  "name": "agydietion",
+  "displayName": "AGY Dietion",
+  "version": "1.0.0",
+  "description": "FreeHand-inspired efficiency companion for Antigravity: zero-dep prefix diet auditor, shadow-Git per-turn snapshots with 3-way undo, and compaction-resilient scratchpad.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Audit my installed plugins for prefix token bloat and duplicate rules with agydietion",
+    "List shadow-Git checkpoints for this workspace and preview undoing the last turn",
+    "Save a concise working-state anchor in the agydietion scratchpad before /compact"
+  ]
+}

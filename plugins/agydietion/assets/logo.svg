@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- High-contrast rounded badge with ~10% outer margin -->
+  <rect x="12" y="12" width="104" height="104" rx="24" fill="#0F172A" stroke="#22C55E" stroke-width="5"/>
+
+  <!-- Swole flexing left arm -->
+  <path d="M47 75 C32 76 23 68 25 54 C26 48 33 46 37 51 C39 54 37 58 37 61 C40 62 44 63 48 63" fill="#4ADE80" stroke="#052E16" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Left bicep bump -->
+  <path d="M27 62 C29 57 36 57 38 62" fill="#86EFAC" stroke="#052E16" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Swole flexing right arm -->
+  <path d="M81 75 C96 76 105 68 103 54 C102 48 95 46 91 51 C89 54 91 58 91 61 C88 62 84 63 80 63" fill="#4ADE80" stroke="#052E16" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Right bicep bump -->
+  <path d="M101 62 C99 57 92 57 90 62" fill="#86EFAC" stroke="#052E16" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Broccoli stalk torso (muscular V-taper) -->
+  <path d="M47 54 L81 54 L76 102 C75 105 53 105 52 102 Z" fill="#86EFAC" stroke="#052E16" stroke-width="4" stroke-linejoin="round"/>
+  <!-- Subtle stalk abs / definition lines -->
+  <path d="M59 88 H69 M60 95 H68" stroke="#16A34A" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Iconic fluffy broccoli afro crown -->
+  <g fill="#22C55E" stroke="#052E16" stroke-width="4" stroke-linejoin="round">
+    <circle cx="44" cy="45" r="14"/>
+    <circle cx="84" cy="45" r="14"/>
+    <circle cx="55" cy="34" r="15"/>
+    <circle cx="74" cy="34" r="15"/>
+    <circle cx="64" cy="43" r="15"/>
+  </g>
+  <!-- Crown bright green highlights -->
+  <circle cx="53" cy="30" r="4.5" fill="#4ADE80"/>
+  <circle cx="74" cy="31" r="4" fill="#4ADE80"/>
+  <circle cx="41" cy="42" r="3.5" fill="#4ADE80"/>
+
+  <!-- GigaChad pixel sunglasses -->
+  <g fill="#09090B">
+    <rect x="46" y="61" width="36" height="4"/>
+    <rect x="48" y="65" width="14" height="8"/>
+    <rect x="66" y="65" width="14" height="8"/>
+    <rect x="50" y="73" width="10" height="2"/>
+    <rect x="68" y="73" width="10" height="2"/>
+  </g>
+  <!-- White lens glints -->
+  <rect x="50" y="66.5" width="4" height="2.5" fill="#FFFFFF"/>
+  <rect x="68" y="66.5" width="4" height="2.5" fill="#FFFFFF"/>
+
+  <!-- Confident Chad smirk -->
+  <path d="M56 80 Q65 86 73 78" fill="none" stroke="#052E16" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Golden sparkle off right bicep -->
+  <path d="M100 30 L102.5 36.5 L109 39 L102.5 41.5 L100 48 L97.5 41.5 L91 39 L97.5 36.5 Z" fill="#FACC15"/>
+</svg>

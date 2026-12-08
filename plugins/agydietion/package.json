@@ -1,0 +1,16 @@
+{
+  "name": "agydietion",
+  "version": "1.0.0",
+  "description": "Zero-dependency FreeHand-inspired efficiency plugin for Google Antigravity.",
+  "license": "MIT",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "diet": "node src/cli.mjs diet",
+    "install:plugin": "node scripts/install.mjs"
+  }
+}
