@@ -433,3 +433,56 @@ test("13. context-guard read-drip detector fires on >=5 reads/searches across >=
 		await fsp.rm(tmp, { recursive: true, force: true });
 	}
 });
+
+test("14. Direct lang='python', digest()/compact(), safeSlice(), and JSONL distill()", async () => {
+	const { CodeModeRunner } = await import("../src/sandbox.mjs");
+	const { safeSlice, smartDigest, compactLog } = await import("../src/digest.mjs");
+	const { buildLocalTools } = await import("../src/tools-local.mjs");
+	const { McpBridge } = await import("../src/mcp-bridge.mjs");
+	const { ToolSearchEngine } = await import("../src/search.mjs");
+
+	const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-turbo-reg14-"));
+	try {
+		const { specs } = buildLocalTools(() => tmp);
+		const bridge = new McpBridge({ getRoots: () => [] });
+		const search = new ToolSearchEngine({ localSpecs: specs, mcpBridge: bridge });
+		const runner = new CodeModeRunner({ mcpBridge: bridge, searchEngine: search, getDefaultCwd: () => tmp });
+
+		// 14a: Direct Python without JS escaping (${}, backticks, quotes)
+		const pyRes = await runner.execute({
+			lang: "python",
+			args: ["world"],
+			code: "import sys\nx = '${not_js} `backtick`'\nprint(x, sys.argv[1])",
+		});
+		assert.equal(pyRes.isError, false, pyRes.text);
+		assert.match(pyRes.text, /\$\{not_js\} `backtick` world/);
+
+		// 14b: Unsupported lang rejected cleanly
+		const badLang = await runner.execute({ lang: "ruby", code: "puts 1" });
+		assert.equal(badLang.isError, true);
+		assert.match(badLang.text, /Unsupported lang/);
+
+		// 14c: compactLog & smartDigest + surrogate-safe safeSlice
+		const log = Array.from({ length: 40 }, (_, i) => `PASS test_${i}.mjs`).join("\n") + "\nError: assertion failed at foo:12\n";
+		const compacted = compactLog(log, { maxChars: 400 });
+		assert.match(compacted, /Error: assertion failed/);
+		assert.ok(compacted.length <= 400);
+
+		const emoji = "```js\n" + "😀".repeat(20);
+		const sliced = safeSlice(emoji, 18);
+		assert.ok(sliced.endsWith("\n```"));
+		assert.ok(!/[\uD800-\uDBFF]$/.test(sliced.slice(0, -4)));
+
+		const dig = smartDigest('{"a":1,"b":2}\n', { maxChars: 300 });
+		assert.equal(dig.kind, "json");
+
+		// 14d: distill() on multi-line JSONL
+		const distillSpec = specs.find((s) => s.name === "distill");
+		const jsonl = '{"ok":true,"id":1}\n{"ok":false,"error":"boom","id":2}\n';
+		const dRes = await distillSpec.run({ data: jsonl }, {});
+		assert.equal(dRes.totalCount, 2);
+		assert.equal(dRes.errorCount, 1);
+	} finally {
+		await fsp.rm(tmp, { recursive: true, force: true });
+	}
+});

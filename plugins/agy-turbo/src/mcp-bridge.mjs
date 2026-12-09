@@ -10,12 +10,14 @@ import {
 } from "@earendil-works/pi-mcp";
 
 const SELF_SERVER_RX =
-	/^(?:repl|codemode|code-mode|codemode_repl|antigravity-codemode|antigravity_codemode_repl|agy-turbo|agy-turbo_repl|agy_turbo_repl)$/i;
+	/^(?:repl|codemode|code-mode|codemode-repl|codemode_repl|antigravity-codemode|antigravity_codemode_repl|agy-turbo|agy-turbo-repl|agy-turbo_repl|agy_turbo_repl)$/i;
 
 function isExcludedServer(name, cfg) {
 	if (SELF_SERVER_RX.test(name)) return true;
-	const serialized = JSON.stringify(cfg?.args ?? "");
-	return /plugins[\\/][^\\/"]*(?:codemode|agy-turbo)/i.test(serialized);
+	const parts = [cfg?.command, ...(Array.isArray(cfg?.args) ? cfg.args : [])]
+		.filter((v) => typeof v === "string")
+		.map((v) => v.replace(/\\/g, "/"));
+	return parts.some((p) => /(?:^|\/)plugins\/(?:[^/]*\/)?(?:antigravity-codemode|agy-turbo)(?:\/|$)/i.test(p));
 }
 
 function readJsonSafe(filePath) {
@@ -297,10 +299,12 @@ export class McpBridge {
 		for (const [server, toolsMap] of this.schemaIndex.entries()) {
 			const live = this.pool.has(server);
 			const cfg = this.servers.get(server);
+			const unambiguousShort =
+				cfg?.shortName && this.#resolveServerName(cfg.shortName) === server ? cfg.shortName : undefined;
 			for (const tool of toolsMap.values()) {
 				items.push({
 					server,
-					shortServer: cfg?.shortName,
+					shortServer: unambiguousShort,
 					name: tool.name,
 					fullName: `mcp__${server}__${tool.name}`,
 					description: tool.description,
@@ -361,10 +365,11 @@ export class McpBridge {
 					});
 
 		const defaultTimeoutMs = /(?:^|_)external-models$/i.test(serverName) ? 165_000 : 60_000;
+		const cfgTimeout = Number(config.timeout);
 		const client = new McpClient({
 			name: "agy-turbo-gateway",
 			version: "1.1.0",
-			requestTimeoutMs: Number(config.timeout) > 0 ? Number(config.timeout) : defaultTimeoutMs,
+			requestTimeoutMs: Number.isFinite(cfgTimeout) && cfgTimeout > 0 ? cfgTimeout : defaultTimeoutMs,
 			roots: () => this.getRoots(),
 		});
 

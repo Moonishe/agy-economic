@@ -7,6 +7,7 @@ import {
 	loadQuickJSWasm,
 	parseCodemodeSource,
 } from "@earendil-works/pi-codemode";
+import { formatSmartOverflow } from "./digest.mjs";
 import { buildLocalTools } from "./tools-local.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
@@ -77,8 +78,12 @@ export async function pruneTempOverflowDir(
 			const st = await fsp.stat(fp);
 			if (!st.isFile()) continue;
 			if (maxAgeMs > 0 && now - st.mtimeMs > maxAgeMs) {
-				await fsp.unlink(fp).catch(() => {});
-				pruned += 1;
+				try {
+					await fsp.unlink(fp);
+					pruned += 1;
+				} catch {
+					// Ignore unlink error
+				}
 			} else {
 				kept.push({ fp, mtimeMs: st.mtimeMs });
 			}
@@ -86,15 +91,21 @@ export async function pruneTempOverflowDir(
 			// Ignore per-file stat errors
 		}
 	}
+	let remaining = kept.length;
 	if (maxFiles > 0 && kept.length > maxFiles) {
 		kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
 		const excess = kept.slice(0, kept.length - maxFiles);
 		for (const item of excess) {
-			await fsp.unlink(item.fp).catch(() => {});
-			pruned += 1;
+			try {
+				await fsp.unlink(item.fp);
+				pruned += 1;
+				remaining -= 1;
+			} catch {
+				// Ignore unlink error
+			}
 		}
 	}
-	return { pruned, remaining: maxFiles > 0 ? Math.min(kept.length, maxFiles) : kept.length };
+	return { pruned, remaining };
 }
 
 async function persistOverflowText(fullText) {
@@ -116,14 +127,8 @@ async function truncateWithOverflow(text, maxChars) {
 	} catch {
 		// Best effort
 	}
-	const headBudget = Math.min(Math.max(40, Math.floor(maxChars * 0.55)), Math.floor(maxChars * 0.6));
-	const tailBudget = Math.min(Math.max(20, Math.floor(maxChars * 0.3)), Math.max(0, maxChars - headBudget));
-	if (headBudget + tailBudget >= text.length) return text;
-	const omitted = text.length - headBudget - tailBudget;
-	const note = savedPath
-		? `\n... [truncated ${omitted} chars; full output saved to ${savedPath}] ...\n`
-		: `\n... [truncated ${omitted} chars] ...\n`;
-	return `${text.slice(0, headBudget)}${note}${text.slice(text.length - tailBudget)}`;
+	void pruneTempOverflowDir().catch(() => {});
+	return formatSmartOverflow(text, maxChars, savedPath);
 }
 
 export class CodeModeRunner {
@@ -134,8 +139,92 @@ export class CodeModeRunner {
 		this.store = {};
 	}
 
-	async execute({ code, cwd, timeoutMs, maxOutputChars, signal } = {}) {
+	async execute({ code, lang = "js", args, cwd, timeoutMs, maxOutputChars, signal } = {}) {
 		const startedAt = Date.now();
+		const normLang = typeof lang === "string" ? lang.trim().toLowerCase() : "js";
+		if (normLang !== "js" && normLang !== "python") {
+			return {
+				text: `Script failed (0ms, 0 calls)\nScript error: Error: Unsupported lang '${lang}'. Expected 'js' or 'python'.`,
+				images: [],
+				isError: true,
+				rawResult: null,
+			};
+		}
+
+		if (normLang === "python") {
+			const rawSource = typeof code === "string" ? code : "";
+			if (!rawSource.trim()) {
+				return {
+					text: "Script failed (0ms, 0 calls)\nScript error: Error: code must be a non-empty Python string.",
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
+			const activeCwd = cwd ? path.resolve(this.getDefaultCwd(), cwd) : this.getDefaultCwd();
+			let cwdIsDir = false;
+			try {
+				cwdIsDir = fs.statSync(activeCwd).isDirectory();
+			} catch {
+				cwdIsDir = false;
+			}
+			if (!cwdIsDir) {
+				return {
+					text: `Script failed (0ms, 0 calls)\nScript error: Error: Working directory does not exist or is not a directory: ${activeCwd}`,
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
+			const parsedTimeout = timeoutMs !== undefined && timeoutMs !== null && timeoutMs !== "" ? Number(timeoutMs) : NaN;
+			const effectiveTimeoutMs = Math.min(
+				MAX_TIMEOUT_MS,
+				Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_TIMEOUT_MS),
+			);
+			const parsedLimit = Number(maxOutputChars);
+			const charLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
+				? Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, parsedLimit))
+				: DEFAULT_MAX_OUTPUT_CHARS;
+
+			const { specs } = buildLocalTools(() => activeCwd, {
+				getRemainingMs: () => effectiveTimeoutMs,
+				getAbortSignal: () => signal,
+			});
+			const pySpec = specs.find((s) => s.name === "python");
+			if (!pySpec) {
+				return {
+					text: "Script failed (0ms, 0 calls)\nScript error: Error: Python runner is unavailable.",
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
+			const pyRes = await pySpec.run(
+				{
+					code: rawSource,
+					args: Array.isArray(args) ? args.map((a) => String(a)) : [],
+					cwd: activeCwd,
+					timeoutMs: effectiveTimeoutMs,
+				},
+				{ signal },
+			);
+			const wallMs = Date.now() - startedAt;
+			const ok = pyRes.exitCode === 0 && !pyRes.timedOut;
+			const header = `${ok ? "Python completed" : "Python failed"} (${wallMs}ms, exit ${pyRes.exitCode})`;
+			const sections = [];
+			if (pyRes.stdout) sections.push(pyRes.stdout.trimEnd());
+			if (pyRes.stderr) sections.push(`<stderr>\n${pyRes.stderr.trimEnd()}\n</stderr>`);
+			if (pyRes.timedOut) sections.push(`Timed out after ${effectiveTimeoutMs}ms.`);
+			if (pyRes.fullOutputPath) sections.push(`Full output: ${pyRes.fullOutputPath}`);
+			const body = await truncateWithOverflow(sections.join("\n\n"), charLimit);
+			return {
+				text: body ? `${header}\n${body}` : header,
+				images: [],
+				isError: !ok,
+				rawResult: pyRes,
+			};
+		}
+
 		let parsed;
 		try {
 			parsed = parseCodemodeSource(typeof code === "string" ? code : "");

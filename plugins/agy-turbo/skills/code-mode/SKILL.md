@@ -34,7 +34,16 @@ const testRun = await $`npm test -- retryPolicy`.nothrow();
 return { edited: target, exitCode: testRun.exitCode, summary: await distill(testRun.stdout) };
 ```
 
-## 2. Built-in `distill()` for Large JSON, JSONL, and Logs
+## 2. Direct Python (`lang: "python"`) & `digest()` / `compact()` / `distill()`
+
+For pure Python (no JS `${}` or backtick escaping needed), pass `lang: "python"` (and optional `args: [...]`) directly to `repl_execute`:
+
+```python
+import json, sys
+print("raw ${literal} `backtick`", sys.argv[1:])
+```
+
+Inside JS `repl_execute`, use `digest(data, { maxChars, query?, section?, lines? })` (JSON/HTML-to-MD/Markdown/diff/log distiller), `compact(logText, { maxChars? })`, or `distill(data, { sampleSize: 3, maxErrors: 50 })` (best for JSON/JSONL error arrays):
 
 ```js
 const raw = await readJson("reports/audit.json");

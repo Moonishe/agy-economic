@@ -4,6 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { compactLog, smartDigest } from "./digest.mjs";
 
 const DEFAULT_READ_MAX_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT_BYTES = 1024 * 1024;
@@ -442,7 +443,7 @@ function createStreamCollector(kind, { onChunk, pauseSource, resumeSource } = {}
 				}
 				overflowed = true;
 				const combined = Buffer.concat([...memChunks, buf], memBytes + buf.length);
-				headBuf = Buffer.from(combined.subarray(0, HALF_SHELL_OUTPUT_BYTES));
+				headBuf = Buffer.from(combined.subarray(0, Math.min(combined.length, HALF_SHELL_OUTPUT_BYTES + 4)));
 				tailBuf = Buffer.from(combined.subarray(Math.max(0, combined.length - HALF_SHELL_OUTPUT_BYTES)));
 				openSpool();
 				writeToSpool(combined);
@@ -508,8 +509,33 @@ function createStreamCollector(kind, { onChunk, pauseSource, resumeSource } = {}
 function pipeFileIntoStream(srcPath, destStream) {
 	return new Promise((resolve, reject) => {
 		const rs = fs.createReadStream(srcPath);
-		rs.on("error", reject);
-		rs.on("end", resolve);
+		let settled = false;
+		const cleanup = () => {
+			rs.off("error", onErr);
+			rs.off("end", onEnd);
+			destStream.off("error", onErr);
+			destStream.off("close", onDestClose);
+		};
+		const onErr = (err) => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			rs.destroy();
+			reject(err);
+		};
+		const onDestClose = () => {
+			onErr(new Error("Destination stream closed before pipe finished"));
+		};
+		const onEnd = () => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			resolve();
+		};
+		rs.on("error", onErr);
+		rs.on("end", onEnd);
+		destStream.on("error", onErr);
+		destStream.on("close", onDestClose);
 		rs.pipe(destStream, { end: false });
 	});
 }
@@ -1579,9 +1605,10 @@ function execDistill(inputObj) {
 			try {
 				target = JSON.parse(trimmed);
 			} catch {
-				// Treat as plain text/log
+				// Fall through to JSONL or plain text/log
 			}
-		} else if (trimmed.includes("\n")) {
+		}
+		if (typeof target === "string" && trimmed.includes("\n")) {
 			const rawLines = trimmed.replace(/\r\n/g, "\n").split("\n");
 			const firstLine = rawLines[0]?.trim() || "";
 			if (firstLine.startsWith("{") && firstLine.endsWith("}")) {
@@ -2608,16 +2635,60 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 				),
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
 		},
+		{
+			name: "digest",
+			namespace: "codemode",
+			eager: false,
+			description: "Structurally digest JSON, HTML (into Markdown), Markdown, diff, or log text within a char budget.",
+			signature:
+				"digest(data: unknown, opts?: { maxChars?: number; kind?: string; query?: string; section?: string; lines?: string }): { kind: string; text: string; totalLines: number; ratio: number }",
+			inputSchema: {
+				type: "object",
+				properties: {
+					data: {},
+					maxChars: { type: "integer", minimum: 120, maximum: 24000 },
+					kind: { type: "string" },
+					query: { type: "string" },
+					section: { type: "string" },
+					lines: { type: "string" },
+				},
+				required: ["data"],
+			},
+			run: (args) => {
+				const raw = typeof args.data === "string" ? args.data : JSON.stringify(args.data ?? "");
+				return smartDigest(raw, args);
+			},
+			mapPositional: (data, opts) => ({ data, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "compact",
+			namespace: "codemode",
+			eager: false,
+			description: "Compact noisy build/test logs by folding repeated lines/passed suites while prioritizing errors.",
+			signature: "compact(text: string, opts?: { maxChars?: number }): string",
+			inputSchema: {
+				type: "object",
+				properties: {
+					text: { type: "string" },
+					maxChars: { type: "integer", minimum: 120, maximum: 24000 },
+				},
+				required: ["text"],
+			},
+			run: (args) => compactLog(typeof args.text === "string" ? args.text : String(args.text ?? ""), args),
+			mapPositional: (text, opts) => ({ text, ...(isPlainObject(opts) ? opts : {}) }),
+		},
 	];
 
-	const tools = toolSpecs.map((spec) => ({
-		name: spec.name,
-		namespace: spec.namespace,
-		description: spec.description,
-		inputSchema: spec.inputSchema,
-		...(spec.outputSchema ? { outputSchema: spec.outputSchema } : {}),
-		execute: (args, ctx) => spec.run(isPlainObject(args) ? args : spec.mapPositional(args), ctx),
-	}));
+	const tools = toolSpecs
+		.filter((spec) => spec.eager !== false)
+		.map((spec) => ({
+			name: spec.name,
+			namespace: spec.namespace,
+			description: spec.description,
+			inputSchema: spec.inputSchema,
+			...(spec.outputSchema ? { outputSchema: spec.outputSchema } : {}),
+			execute: (args, ctx) => spec.run(isPlainObject(args) ? args : spec.mapPositional(args), ctx),
+		}));
 
 	const globals = toolSpecs.map((spec) => ({
 		name: spec.name,
