@@ -181,6 +181,14 @@ export class CodeModeRunner {
 					// Keep source untouched on malformed directive
 				}
 			}
+			if (!rawSource.trim()) {
+				return {
+					text: "Script failed (0ms, 0 calls)\nScript error: Error: code must contain Python statements after @options.",
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
 			const activeCwd = cwd ? path.resolve(this.getDefaultCwd(), cwd) : this.getDefaultCwd();
 			let cwdIsDir = false;
 			try {
@@ -227,15 +235,26 @@ export class CodeModeRunner {
 					rawResult: null,
 				};
 			}
-			const pyRes = await pySpec.run(
-				{
-					code: rawSource,
-					args: Array.isArray(args) ? args.map((a) => String(a)) : [],
-					cwd: activeCwd,
-					timeoutMs: Math.max(100, deadlineMs - Date.now()),
-				},
-				{ signal },
-			);
+			let pyRes;
+			try {
+				pyRes = await pySpec.run(
+					{
+						code: rawSource,
+						args: Array.isArray(args) ? args.map((a) => String(a)) : [],
+						cwd: activeCwd,
+						timeoutMs: Math.max(100, deadlineMs - Date.now()),
+					},
+					{ signal },
+				);
+			} catch (err) {
+				const wallMs = Date.now() - startedAt;
+				return {
+					text: `Python failed (${wallMs}ms)\nScript error: ${err?.name || "Error"}: ${err?.message || String(err)}`,
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
 			const wallMs = Date.now() - startedAt;
 			const ok = pyRes.exitCode === 0 && !pyRes.timedOut;
 			const fullRef = pyRes.fullOutputPath ? `, fullOutput: ${pyRes.fullOutputPath}` : "";
@@ -341,8 +360,8 @@ export class CodeModeRunner {
 				name: "mcp.connect",
 				description: "Connect lazily to a configured MCP server.",
 				spread: true,
-				execute: ([arg]) =>
-					this.mcpBridge.connect(isPlainObject(arg) ? arg.server : arg),
+				execute: ([arg], ctx) =>
+					this.mcpBridge.connect(isPlainObject(arg) ? arg.server : arg, ctx?.signal),
 			},
 			{
 				name: "mcp.disconnect",

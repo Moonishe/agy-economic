@@ -124,6 +124,7 @@ export class McpBridge {
 		this.aliases = new Map();
 		this.pool = new Map();
 		this.connecting = new Map();
+		this.connectingMeta = new Map();
 		this.connectGenerations = new Map();
 		this.schemaIndex = new Map();
 		this.getRoots = options.getRoots ?? (() => []);
@@ -289,9 +290,13 @@ export class McpBridge {
 				this.schemaIndex.set(name, live.tools);
 			}
 		}
-		for (const name of this.connecting.keys()) {
-			if (!this.servers.has(name)) {
+		for (const name of [...this.connecting.keys()]) {
+			const nextCfg = this.servers.get(name);
+			const meta = this.connectingMeta.get(name);
+			if (!nextCfg || (meta?.transportSig && meta.transportSig !== this.#transportSignature(nextCfg))) {
 				this.#bumpGeneration(name);
+				this.connecting.delete(name);
+				this.connectingMeta.delete(name);
 			}
 		}
 	}
@@ -366,9 +371,11 @@ export class McpBridge {
 			const gen = this.#bumpGeneration(serverName);
 			const entry = this.servers.get(serverName);
 			const transportSig = this.#transportSignature(entry);
+			this.connectingMeta.set(serverName, { transportSig });
 			promise = this.#connectImpl(serverName, gen, transportSig).finally(() => {
 				if (this.connecting.get(serverName) === promise) {
 					this.connecting.delete(serverName);
+					this.connectingMeta.delete(serverName);
 				}
 			});
 			this.connecting.set(serverName, promise);
@@ -490,6 +497,7 @@ export class McpBridge {
 		const serverName = this.#resolveServerName(rawServerName);
 		this.#bumpGeneration(serverName);
 		this.connecting.delete(serverName);
+		this.connectingMeta.delete(serverName);
 		const live = this.pool.get(serverName);
 		if (!live) return { server: serverName, disconnected: false };
 		this.pool.delete(serverName);

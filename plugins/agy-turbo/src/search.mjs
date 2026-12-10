@@ -186,6 +186,7 @@ export class ToolSearchEngine {
 				namespace: e.namespace,
 				description: e.description,
 				connected: e.connected,
+				configured: e.configured,
 			}));
 		}
 
@@ -248,6 +249,7 @@ export class ToolSearchEngine {
 			namespace: entry.namespace,
 			description: entry.description,
 			connected: entry.connected,
+			configured: entry.configured,
 		}));
 	}
 
