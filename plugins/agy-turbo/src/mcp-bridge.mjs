@@ -124,10 +124,32 @@ export class McpBridge {
 		this.aliases = new Map();
 		this.pool = new Map();
 		this.connecting = new Map();
+		this.connectGenerations = new Map();
 		this.schemaIndex = new Map();
 		this.getRoots = options.getRoots ?? (() => []);
 
 		this.reloadConfigsAndCache();
+	}
+
+	#bumpGeneration(serverName) {
+		const next = (this.connectGenerations.get(serverName) ?? 0) + 1;
+		this.connectGenerations.set(serverName, next);
+		return next;
+	}
+
+	#transportSignature(entry) {
+		if (!entry) return "";
+		const c = entry.config || {};
+		return JSON.stringify({
+			transport: entry.transport,
+			url: c.url ?? c.serverUrl ?? "",
+			headers: c.headers ?? null,
+			command: c.command ?? "",
+			args: Array.isArray(c.args) ? c.args : [],
+			env: c.env ?? null,
+			cwd: c.cwd ?? "",
+			timeout: c.timeout ?? null,
+		});
 	}
 
 	#resolveServerName(name) {
@@ -254,15 +276,22 @@ export class McpBridge {
 			}
 		}
 
-		// Preserve live connected server schemas and prune servers removed from config.
+		// Preserve live connected server schemas and prune servers removed or transport-changed in config.
 		for (const [name, live] of this.pool.entries()) {
-			if (!this.servers.has(name)) {
+			const nextCfg = this.servers.get(name);
+			if (!nextCfg || (live.transportSig && live.transportSig !== this.#transportSignature(nextCfg))) {
+				this.#bumpGeneration(name);
 				this.pool.delete(name);
 				live.client?.close?.().catch(() => {});
 				continue;
 			}
-			if (live.tools && live.tools.size > 0) {
+			if (live.tools) {
 				this.schemaIndex.set(name, live.tools);
+			}
+		}
+		for (const name of this.connecting.keys()) {
+			if (!this.servers.has(name)) {
+				this.#bumpGeneration(name);
 			}
 		}
 	}
@@ -317,7 +346,10 @@ export class McpBridge {
 		return items;
 	}
 
-	async connect(rawServerName) {
+	async connect(rawServerName, signal) {
+		if (signal?.aborted) {
+			throw new Error(`Aborted before connecting MCP server '${rawServerName}'`);
+		}
 		const serverName = this.#resolveServerName(rawServerName);
 		const existing = this.pool.get(serverName);
 		if (existing) {
@@ -329,18 +361,40 @@ export class McpBridge {
 			};
 		}
 
-		if (this.connecting.has(serverName)) {
-			return this.connecting.get(serverName);
+		let promise = this.connecting.get(serverName);
+		if (!promise) {
+			const gen = this.#bumpGeneration(serverName);
+			const entry = this.servers.get(serverName);
+			const transportSig = this.#transportSignature(entry);
+			promise = this.#connectImpl(serverName, gen, transportSig).finally(() => {
+				if (this.connecting.get(serverName) === promise) {
+					this.connecting.delete(serverName);
+				}
+			});
+			this.connecting.set(serverName, promise);
 		}
-
-		const promise = this.#connectImpl(serverName).finally(() => {
-			this.connecting.delete(serverName);
+		if (!signal) return promise;
+		return new Promise((resolve, reject) => {
+			if (signal.aborted) {
+				reject(new Error(`Aborted while connecting MCP server '${serverName}'`));
+				return;
+			}
+			const onAbort = () => reject(new Error(`Aborted while connecting MCP server '${serverName}'`));
+			signal.addEventListener("abort", onAbort, { once: true });
+			promise.then(
+				(val) => {
+					signal.removeEventListener("abort", onAbort);
+					resolve(val);
+				},
+				(err) => {
+					signal.removeEventListener("abort", onAbort);
+					reject(err);
+				},
+			);
 		});
-		this.connecting.set(serverName, promise);
-		return promise;
 	}
 
-	async #connectImpl(serverName) {
+	async #connectImpl(serverName, gen, transportSig) {
 		const entry = this.servers.get(serverName);
 		if (!entry) {
 			throw new Error(
@@ -385,7 +439,15 @@ export class McpBridge {
 
 		try {
 			await client.connect(transport);
+			if (this.connectGenerations.get(serverName) !== gen || !this.servers.has(serverName)) {
+				await client.close().catch(() => {});
+				throw new Error(`MCP server '${serverName}' connection superseded or removed`);
+			}
 			const liveToolsList = await client.listTools();
+			if (this.connectGenerations.get(serverName) !== gen || !this.servers.has(serverName)) {
+				await client.close().catch(() => {});
+				throw new Error(`MCP server '${serverName}' connection superseded or removed`);
+			}
 			const toolsMap = new Map();
 			for (const t of liveToolsList) {
 				const vis = t?._meta?.ui?.visibility;
@@ -402,6 +464,7 @@ export class McpBridge {
 			this.pool.set(serverName, {
 				client,
 				transport,
+				transportSig,
 				tools: toolsMap,
 				connectedAt: Date.now(),
 			});
@@ -425,6 +488,8 @@ export class McpBridge {
 
 	async disconnect(rawServerName) {
 		const serverName = this.#resolveServerName(rawServerName);
+		this.#bumpGeneration(serverName);
+		this.connecting.delete(serverName);
 		const live = this.pool.get(serverName);
 		if (!live) return { server: serverName, disconnected: false };
 		this.pool.delete(serverName);
@@ -437,8 +502,8 @@ export class McpBridge {
 	}
 
 	async disconnectAll() {
-		const names = [...this.pool.keys()];
-		await Promise.allSettled(names.map((name) => this.disconnect(name)));
+		const names = new Set([...this.pool.keys(), ...this.connecting.keys()]);
+		await Promise.allSettled([...names].map((name) => this.disconnect(name)));
 	}
 
 	async call(rawServerName, toolName, args = {}, signal) {
@@ -450,7 +515,7 @@ export class McpBridge {
 		}
 		const serverName = this.#resolveServerName(rawServerName);
 		if (!this.pool.has(serverName)) {
-			await this.connect(serverName);
+			await this.connect(serverName, signal);
 		}
 		const live = this.pool.get(serverName);
 		if (!live) {
@@ -463,7 +528,7 @@ export class McpBridge {
 	async listResources(rawServerName, signal) {
 		const serverName = this.#resolveServerName(rawServerName);
 		if (!this.pool.has(serverName)) {
-			await this.connect(serverName);
+			await this.connect(serverName, signal);
 		}
 		const live = this.pool.get(serverName);
 		return live.client.listResources({ signal });
@@ -472,7 +537,7 @@ export class McpBridge {
 	async readResource(rawServerName, uri, signal) {
 		const serverName = this.#resolveServerName(rawServerName);
 		if (!this.pool.has(serverName)) {
-			await this.connect(serverName);
+			await this.connect(serverName, signal);
 		}
 		const live = this.pool.get(serverName);
 		return live.client.readResource(uri, { signal });

@@ -1,4 +1,5 @@
 import { renderToolSignature, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
+import { safeSlice } from "./digest.mjs";
 
 const K1 = 1.2;
 const B = 0.75;
@@ -274,6 +275,7 @@ export class ToolSearchEngine {
 			callExample: entry.callExample,
 			inputSchema: entry.inputSchema,
 			connected: entry.connected,
+			configured: entry.configured,
 		};
 	}
 
@@ -303,12 +305,16 @@ export class ToolSearchEngine {
 	}
 
 	formatSearchReport({ query = "", namespace, detail = "signatures", limit = 6, maxChars = 4500 } = {}) {
+		const budget = Math.max(120, Number(maxChars) || 4500);
 		const matches = this.searchTools(query, { limit, namespace });
 		const servers = this.mcpBridge.listServers();
 
 		if (matches.length === 0) {
 			const availableNs = [...new Set(["fs", "shell", "mcp", "codemode", ...servers.map((s) => s.name)])];
-			return `No tools matched query=${JSON.stringify(query)}${namespace ? ` namespace=${namespace}` : ""}.\nAvailable namespaces: ${availableNs.join(", ")}`;
+			return safeSlice(
+				`No tools matched query=${JSON.stringify(query)}${namespace ? ` namespace=${namespace}` : ""}.\nAvailable namespaces: ${availableNs.join(", ")}`,
+				budget,
+			);
 		}
 
 		const lines = [
@@ -319,13 +325,16 @@ export class ToolSearchEngine {
 		let currentChars = lines.join("\n").length;
 		for (const item of matches) {
 			const info = this.describeTool(item.name);
-			if (detail === "summary" || currentChars >= maxChars) {
-				const summaryLine = `- ${item.name} [${item.namespace}${item.connected ? "" : ", lazy"}] — ${item.description}`;
+			const stateLabel = item.connected ? "ready" : item.configured === false ? "cache-only" : "lazy-connect";
+			const shortState = item.connected ? "" : item.configured === false ? ", cache-only" : ", lazy";
+			const summaryLine = `- ${item.name} [${item.namespace}${shortState}] — ${item.description}`;
+			if (detail === "summary" || currentChars >= budget) {
+				if (currentChars + summaryLine.length + 1 > budget && lines.length > 2) break;
 				lines.push(summaryLine);
 				currentChars += summaryLine.length + 1;
 				continue;
 			}
-			const block = [`### ${item.name} (${item.namespace}${item.connected ? ", ready" : ", lazy-connect"})`];
+			const block = [`### ${item.name} (${item.namespace}, ${stateLabel})`];
 			if (item.description) block.push(item.description);
 			if (info?.signature) {
 				block.push("```ts");
@@ -340,8 +349,8 @@ export class ToolSearchEngine {
 			}
 			block.push("");
 			const blockText = block.join("\n");
-			if (currentChars + blockText.length > maxChars && lines.length > 2) {
-				const summaryLine = `- ${item.name} [${item.namespace}${item.connected ? "" : ", lazy"}] — ${item.description}`;
+			if (currentChars + blockText.length + 1 > budget && lines.length > 2) {
+				if (currentChars + summaryLine.length + 1 > budget) break;
 				lines.push(summaryLine);
 				currentChars += summaryLine.length + 1;
 			} else {
@@ -350,6 +359,6 @@ export class ToolSearchEngine {
 			}
 		}
 
-		return lines.join("\n").trim();
+		return safeSlice(lines.join("\n").trim(), budget);
 	}
 }

@@ -486,3 +486,59 @@ test("14. Direct lang='python', digest()/compact(), safeSlice(), and JSONL disti
 		await fsp.rm(tmp, { recursive: true, force: true });
 	}
 });
+
+test("15. safeSlice small fence cap, decimal error counts, multi-file diff without git header, search maxChars, and Python # @options", async () => {
+	const { CodeModeRunner } = await import("../src/sandbox.mjs");
+	const { safeSlice, compactLog, digestDiff } = await import("../src/digest.mjs");
+	const { buildLocalTools } = await import("../src/tools-local.mjs");
+	const { McpBridge } = await import("../src/mcp-bridge.mjs");
+	const { ToolSearchEngine } = await import("../src/search.mjs");
+
+	const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-turbo-reg15-"));
+	try {
+		// 15a: safeSlice never exceeds maxChars even on short opener
+		const sSmall = safeSlice("```abcdef", 3);
+		assert.ok(sSmall.length <= 3, `expected <=3 chars, got ${sSmall.length}`);
+
+		// 15b: "Errors: 0.5" and "1.0 errors" are NOT suppressed as zero counts
+		const decLog = "PASS ok1\nErrors: 0.5\n1.0 errors in module\n0 errors in clean\n";
+		const decOut = compactLog(decLog, { maxChars: 600 });
+		assert.match(decOut, /Errors: 0\.5/);
+		assert.match(decOut, /1\.0 errors/);
+
+		// 15c: digestDiff splits multi-file unified diff without `diff --git`
+		const multiDiff = [
+			"--- a/one.js",
+			"+++ b/one.js",
+			"@@ -1 +1 @@",
+			"-a",
+			"+b",
+			"--- a/two.js",
+			"+++ b/two.js",
+			"@@ -1 +1 @@",
+			"-x",
+			"+y",
+			" ".repeat(500),
+		].join("\n");
+		const dOut = digestDiff(multiDiff, { maxChars: 350 });
+		assert.match(dOut, /Diff summary \(2 files/);
+
+		// 15d: formatSearchReport enforces strict maxChars cap
+		const { specs } = buildLocalTools(() => tmp);
+		const bridge = new McpBridge({ getRoots: () => [] });
+		const search = new ToolSearchEngine({ localSpecs: specs, mcpBridge: bridge });
+		const rep = search.formatSearchReport({ query: "read", limit: 10, maxChars: 220 });
+		assert.ok(rep.length <= 220, `expected <=220 chars, got ${rep.length}`);
+
+		// 15e: Python # @options directive is stripped and respected
+		const runner = new CodeModeRunner({ mcpBridge: bridge, searchEngine: search, getDefaultCwd: () => tmp });
+		const pyRes = await runner.execute({
+			lang: "python",
+			code: '# @options: {"max_output_tokens": 30}\nprint("X" * 300)',
+		});
+		assert.equal(pyRes.isError, false, pyRes.text);
+		assert.match(pyRes.text, /truncated/);
+	} finally {
+		await fsp.rm(tmp, { recursive: true, force: true });
+	}
+});

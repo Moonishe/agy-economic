@@ -152,7 +152,7 @@ export class CodeModeRunner {
 		}
 
 		if (normLang === "python") {
-			const rawSource = typeof code === "string" ? code : "";
+			let rawSource = typeof code === "string" ? code : "";
 			if (!rawSource.trim()) {
 				return {
 					text: "Script failed (0ms, 0 calls)\nScript error: Error: code must be a non-empty Python string.",
@@ -160,6 +160,26 @@ export class CodeModeRunner {
 					isError: true,
 					rawResult: null,
 				};
+			}
+			if (signal?.aborted) {
+				return {
+					text: "Script failed (0ms, 0 calls)\nScript error: Error: Command aborted before start",
+					images: [],
+					isError: true,
+					rawResult: null,
+				};
+			}
+			let pyOptions = {};
+			const firstNl = rawSource.indexOf("\n");
+			const firstLine = (firstNl === -1 ? rawSource : rawSource.slice(0, firstNl)).trim();
+			const optMatch = /^(?:#|\/\/)\s*@options:\s*(\{.*\})$/.exec(firstLine);
+			if (optMatch) {
+				try {
+					pyOptions = JSON.parse(optMatch[1]);
+					rawSource = firstNl === -1 ? "" : rawSource.slice(firstNl + 1);
+				} catch {
+					// Keep source untouched on malformed directive
+				}
 			}
 			const activeCwd = cwd ? path.resolve(this.getDefaultCwd(), cwd) : this.getDefaultCwd();
 			let cwdIsDir = false;
@@ -176,18 +196,26 @@ export class CodeModeRunner {
 					rawResult: null,
 				};
 			}
-			const parsedTimeout = timeoutMs !== undefined && timeoutMs !== null && timeoutMs !== "" ? Number(timeoutMs) : NaN;
+			const rawTimeout = pyOptions.timeout_ms ?? pyOptions.timeoutMs ?? timeoutMs;
+			const parsedTimeout = rawTimeout !== undefined && rawTimeout !== null && rawTimeout !== "" ? Number(rawTimeout) : NaN;
 			const effectiveTimeoutMs = Math.min(
 				MAX_TIMEOUT_MS,
 				Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_TIMEOUT_MS),
 			);
-			const parsedLimit = Number(maxOutputChars);
-			const charLimit = Number.isFinite(parsedLimit) && parsedLimit > 0
-				? Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, parsedLimit))
-				: DEFAULT_MAX_OUTPUT_CHARS;
+			const deadlineMs = startedAt + effectiveTimeoutMs;
+			let charLimit = DEFAULT_MAX_OUTPUT_CHARS;
+			const optTok = Number(pyOptions.max_output_tokens ?? pyOptions.maxOutputTokens);
+			if (Number.isFinite(optTok) && optTok > 0) {
+				charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, optTok * 4));
+			} else {
+				const parsedLimit = Number(maxOutputChars);
+				if (Number.isFinite(parsedLimit) && parsedLimit > 0) {
+					charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, parsedLimit));
+				}
+			}
 
 			const { specs } = buildLocalTools(() => activeCwd, {
-				getRemainingMs: () => effectiveTimeoutMs,
+				getRemainingMs: () => Math.max(1000, deadlineMs - Date.now()),
 				getAbortSignal: () => signal,
 			});
 			const pySpec = specs.find((s) => s.name === "python");
@@ -204,18 +232,18 @@ export class CodeModeRunner {
 					code: rawSource,
 					args: Array.isArray(args) ? args.map((a) => String(a)) : [],
 					cwd: activeCwd,
-					timeoutMs: effectiveTimeoutMs,
+					timeoutMs: Math.max(100, deadlineMs - Date.now()),
 				},
 				{ signal },
 			);
 			const wallMs = Date.now() - startedAt;
 			const ok = pyRes.exitCode === 0 && !pyRes.timedOut;
-			const header = `${ok ? "Python completed" : "Python failed"} (${wallMs}ms, exit ${pyRes.exitCode})`;
+			const fullRef = pyRes.fullOutputPath ? `, fullOutput: ${pyRes.fullOutputPath}` : "";
+			const header = `${ok ? "Python completed" : "Python failed"} (${wallMs}ms, exit ${pyRes.exitCode}${fullRef})`;
 			const sections = [];
 			if (pyRes.stdout) sections.push(pyRes.stdout.trimEnd());
 			if (pyRes.stderr) sections.push(`<stderr>\n${pyRes.stderr.trimEnd()}\n</stderr>`);
 			if (pyRes.timedOut) sections.push(`Timed out after ${effectiveTimeoutMs}ms.`);
-			if (pyRes.fullOutputPath) sections.push(`Full output: ${pyRes.fullOutputPath}`);
 			const body = await truncateWithOverflow(sections.join("\n\n"), charLimit);
 			return {
 				text: body ? `${header}\n${body}` : header,

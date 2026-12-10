@@ -45,19 +45,24 @@ export function containsKeywordOutsideZeroCount(text, keyword, allowPluralS = fa
 			continue;
 		}
 
-		// Ignore `<standalone '0'> <kw>` (e.g. "0 errors", "0 failed") while keeping "10 failed".
+		// Ignore `<standalone '0'> <kw>` (e.g. "0 errors", "0 failed") while keeping "10 failed" and "1.0 errors".
 		let p = pos;
 		while (p > 0 && (lower[p - 1] === " " || lower[p - 1] === "\t")) p--;
 		const precededByZero =
-			p > 0 && lower[p - 1] === "0" && (p < 2 || !isIdentChar(lower[p - 2]));
+			p > 0 &&
+			lower[p - 1] === "0" &&
+			(p < 2 || (!isIdentChar(lower[p - 2]) && lower[p - 2] !== "."));
 
-		// Ignore `<kw>[s][:|=] <standalone '0'>` (e.g. "Errors: 0", "failed=0").
+		// Ignore `<kw>[s][:|=] <standalone '0'>` (e.g. "Errors: 0", "failed=0") while keeping "Errors: 0.5".
 		let q = after;
 		let followedByZero = false;
 		if (q < lower.length && (lower[q] === ":" || lower[q] === "=")) {
 			q++;
 			while (q < lower.length && (lower[q] === " " || lower[q] === "\t")) q++;
-			if (lower[q] === "0" && (q + 1 >= lower.length || !isIdentChar(lower[q + 1]))) {
+			if (
+				lower[q] === "0" &&
+				(q + 1 >= lower.length || (!isIdentChar(lower[q + 1]) && lower[q + 1] !== "."))
+			) {
 				followedByZero = true;
 			}
 		}
@@ -190,16 +195,22 @@ export function safeSlice(text, maxChars) {
 	let sliced = text.slice(0, end);
 	// Balance fenced code blocks if truncated inside one
 	const fenceMatches = sliced.match(/^\s*```/gm);
-	if (fenceMatches && fenceMatches.length % 2 === 1) {
+	if (fenceMatches && fenceMatches.length % 2 === 1 && maxChars >= 8) {
 		if (sliced.length + 4 <= maxChars) {
 			sliced += "\n```";
 		} else {
-			let cut = Math.max(0, maxChars - 4);
+			let cut = Math.max(0, Math.min(sliced.length, maxChars - 4));
 			if (cut > 0 && cut < sliced.length) {
 				const code = sliced.charCodeAt(cut - 1);
 				if (code >= 0xd800 && code <= 0xdbff) cut -= 1;
 			}
-			sliced = `${sliced.slice(0, cut)}\n\`\`\``;
+			const head = sliced.slice(0, cut);
+			const headFences = head.match(/^\s*```/gm);
+			if (headFences && headFences.length % 2 === 1) {
+				sliced = `${head}\n\`\`\``;
+			} else {
+				sliced = head;
+			}
 		}
 	}
 	return sliced;
@@ -888,13 +899,27 @@ export function digestDiff(raw, { maxChars = 4500 } = {}) {
 	const lines = cleaned.split("\n");
 	const files = [];
 	let cur = null;
+	let sawGitHeader = false;
 	for (let i = 0; i < lines.length; i++) {
 		const l = lines[i];
-		const dm = l.match(/^diff --git a\/(.+?) b\/(.+)$/) || l.match(/^\+\+\+ b\/(.+)$/);
-		if (dm && (l.startsWith("diff --git") || !cur)) {
-			cur = { name: dm[2] || dm[1], added: 0, deleted: 0, startLine: i + 1 };
+		const gitM = l.match(/^diff --git a\/(.+?) b\/(.+)$/);
+		if (gitM) {
+			sawGitHeader = true;
+			cur = { name: gitM[2] || gitM[1], added: 0, deleted: 0, startLine: i + 1 };
 			files.push(cur);
-		} else if (cur) {
+			continue;
+		}
+		if (l.startsWith("--- ") && !sawGitHeader && cur) {
+			cur = null;
+			continue;
+		}
+		const plusM = l.match(/^\+\+\+ (?:b\/)?(.+)$/);
+		if (plusM && (!cur || !sawGitHeader)) {
+			cur = { name: plusM[1], added: 0, deleted: 0, startLine: i + 1 };
+			files.push(cur);
+			continue;
+		}
+		if (cur) {
 			if (l.startsWith("+") && !l.startsWith("+++")) cur.added++;
 			else if (l.startsWith("-") && !l.startsWith("---")) cur.deleted++;
 		}
