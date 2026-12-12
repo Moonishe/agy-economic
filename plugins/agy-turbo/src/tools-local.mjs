@@ -2159,6 +2159,233 @@ function isNarrowCargoTest(cmd) {
 	return hasScopedPkgOrTarget || hasTestFilter;
 }
 
+const bgJobs = new Map();
+const BG_MAX_JOBS = 30;
+
+function readBgLogTail(logPath, maxTailBytes = 256 * 1024) {
+	try {
+		const st = fs.statSync(logPath);
+		if (!st.isFile() || st.size <= 0) return "";
+		const readLen = Math.min(st.size, maxTailBytes);
+		const offset = Math.max(0, st.size - readLen);
+		const buf = Buffer.allocUnsafe(readLen);
+		const fd = fs.openSync(logPath, "r");
+		try {
+			fs.readSync(fd, buf, 0, readLen, offset);
+		} finally {
+			fs.closeSync(fd);
+		}
+		let start = 0;
+		if (offset > 0) {
+			while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+		}
+		return stripAnsi(buf.subarray(start).toString("utf8")).replace(/\r\n/g, "\n");
+	} catch {
+		return "";
+	}
+}
+
+function pruneBgJobs() {
+	if (bgJobs.size <= BG_MAX_JOBS) return;
+	for (const [id, job] of bgJobs.entries()) {
+		if (job.done) {
+			bgJobs.delete(id);
+			if (bgJobs.size <= BG_MAX_JOBS) break;
+		}
+	}
+}
+
+export async function execBgStart(cwd, { command, cwd: subCwd, env, shell = "auto" } = {}) {
+	if (typeof command !== "string" || !command.trim()) {
+		throw new Error("bgStart requires a non-empty command string");
+	}
+	const activeCwd = subCwd ? resolvePath(cwd, subCwd) : cwd;
+	if (!fs.existsSync(activeCwd) || !fs.statSync(activeCwd).isDirectory()) {
+		throw new Error(`Working directory does not exist: ${activeCwd}`);
+	}
+	const shellMode = String(shell || "auto").toLowerCase();
+	const gitBash = findGitBash();
+	const usePwsh =
+		shellMode === "pwsh" ||
+		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(command)) ||
+		!gitBash;
+	const executable = usePwsh ? findPwshBinary() : gitBash;
+	const shellArgs = usePwsh
+		? ["-NoProfile", "-NonInteractive", "-Command", command]
+		: ["-c", command];
+
+	const logDir = path.join(os.tmpdir(), "agy-turbo");
+	fs.mkdirSync(logDir, { recursive: true });
+	const jobId = `bg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+	const logPath = path.join(logDir, `${jobId}.log`);
+	const ws = fs.createWriteStream(logPath, { flags: "a" });
+
+	const child = spawn(executable, shellArgs, {
+		cwd: activeCwd,
+		env: { ...process.env, ...(isPlainObject(env) ? env : {}) },
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+		detached: process.platform !== "win32",
+	});
+
+	let resolveDone;
+	const donePromise = new Promise((r) => {
+		resolveDone = r;
+	});
+	const job = {
+		id: jobId,
+		command,
+		cwd: activeCwd,
+		pid: child.pid ?? null,
+		shellUsed: usePwsh ? "pwsh" : "bash",
+		logPath,
+		startedAt: Date.now(),
+		exitCode: null,
+		done: false,
+		killed: false,
+		child,
+		donePromise,
+	};
+	bgJobs.set(jobId, job);
+	pruneBgJobs();
+
+	let pausedForDrain = false;
+	let logFailed = false;
+	const resumePipes = () => {
+		if (!pausedForDrain) return;
+		pausedForDrain = false;
+		try { child.stdout?.resume(); } catch {}
+		try { child.stderr?.resume(); } catch {}
+	};
+	ws.on("drain", resumePipes);
+	ws.on("error", (err) => {
+		logFailed = true;
+		job.logError = err?.message || String(err);
+		resumePipes();
+	});
+	const writeChunk = (chunk) => {
+		if (!logFailed && !ws.destroyed && !ws.writableEnded) {
+			try {
+				if (ws.write(chunk) === false && !pausedForDrain) {
+					pausedForDrain = true;
+					try { child.stdout?.pause(); } catch {}
+					try { child.stderr?.pause(); } catch {}
+				}
+			} catch {}
+		}
+	};
+	child.stdout?.on("data", writeChunk);
+	child.stderr?.on("data", writeChunk);
+
+	const finalize = (code) => {
+		if (job.done) return;
+		job.done = true;
+		job.exitCode = typeof code === "number" ? code : job.killed ? 143 : 1;
+		try {
+			if (!ws.destroyed && !ws.writableEnded) ws.end();
+		} catch {}
+		resolveDone(job);
+	};
+
+	child.on("error", (err) => {
+		writeChunk(`\n[bgStart spawn error] ${err?.message || String(err)}\n`);
+		finalize(1);
+	});
+	child.on("close", (code) => finalize(code));
+
+	return {
+		jobId,
+		pid: job.pid,
+		shellUsed: job.shellUsed,
+		logPath,
+		running: true,
+	};
+}
+
+export async function execBgWait(jobId, { timeoutMs = 140_000, maxLines = 35 } = {}, signal) {
+	const job = bgJobs.get(String(jobId || "").trim());
+	if (!job) {
+		throw new Error(`Unknown background job '${jobId}'`);
+	}
+	const waitMs = Math.max(200, Math.min(Number(timeoutMs) || 140_000, 155_000));
+	if (!job.done) {
+		if (signal?.aborted) {
+			throw new Error("bgWait aborted");
+		}
+		await new Promise((resolve, reject) => {
+			let timer = null;
+			const cleanup = () => {
+				if (timer) clearTimeout(timer);
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const onAbort = () => {
+				cleanup();
+				reject(new Error("bgWait aborted"));
+			};
+			timer = setTimeout(() => {
+				cleanup();
+				resolve();
+			}, waitMs);
+			timer.unref?.();
+			signal?.addEventListener("abort", onAbort, { once: true });
+			void job.donePromise.then(() => {
+				cleanup();
+				resolve();
+			});
+		});
+	}
+
+	const rawTail = readBgLogTail(job.logPath);
+	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
+	const allLines = rawTail.split("\n").filter((l) => l.trim() !== "");
+	const clean = allLines.filter((l) => !NOISE_BUILD_LINE_RX.test(l));
+	const compactTail = rawTail ? compactLog(clean.length > 0 ? clean.join("\n") : rawTail, { maxChars: cap * 140 }) : "";
+	return {
+		jobId: job.id,
+		running: !job.done,
+		ok: job.done && job.exitCode === 0,
+		exitCode: job.exitCode,
+		timedOut: !job.done,
+		wallMs: Date.now() - job.startedAt,
+		tail: compactTail.split("\n").slice(-cap),
+		logPath: job.logPath,
+		...(job.logError ? { logError: job.logError } : {}),
+	};
+}
+
+export function execBgStatus(jobId) {
+	if (jobId !== undefined && jobId !== null && String(jobId).trim() !== "") {
+		const job = bgJobs.get(String(jobId).trim());
+		if (!job) throw new Error(`Unknown background job '${jobId}'`);
+		return {
+			jobId: job.id,
+			pid: job.pid,
+			running: !job.done,
+			exitCode: job.exitCode,
+			wallMs: Date.now() - job.startedAt,
+			logPath: job.logPath,
+			...(job.logError ? { logError: job.logError } : {}),
+		};
+	}
+	return [...bgJobs.values()].map((job) => ({
+		jobId: job.id,
+		pid: job.pid,
+		running: !job.done,
+		exitCode: job.exitCode,
+		wallMs: Date.now() - job.startedAt,
+		logPath: job.logPath,
+	}));
+}
+
+export async function execBgKill(jobId) {
+	const job = bgJobs.get(String(jobId || "").trim());
+	if (!job) throw new Error(`Unknown background job '${jobId}'`);
+	if (job.done) return { jobId: job.id, killed: false, alreadyDone: true, exitCode: job.exitCode };
+	job.killed = true;
+	await killChildTree(job.child);
+	return { jobId: job.id, killed: true };
+}
+
 function buildRunQuietTimeoutHint(command, effTimeout, totalLines, cleanLines) {
 	const secs = Math.round(effTimeout / 1000);
 	const cmd = String(command || "");
@@ -2676,6 +2903,75 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 			},
 			run: (args) => compactLog(typeof args.text === "string" ? args.text : String(args.text ?? ""), args),
 			mapPositional: (text, opts) => ({ text, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "bgStart",
+			namespace: "shell",
+			eager: false,
+			description: "Start a >170s build/test command in the background (logs to file; zero async host <SYSTEM_MESSAGE>s). Poll with bgWait().",
+			signature: "bgStart(command: string, opts?: { cwd?: string; env?: Record<string, string>; shell?: 'auto'|'pwsh'|'bash' }): Promise<{ jobId: string; pid: number|null; shellUsed: string; logPath: string; running: boolean }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					command: { type: "string" },
+					cwd: { type: "string" },
+					env: { type: "object" },
+					shell: { type: "string", enum: ["auto", "pwsh", "bash"] },
+				},
+				required: ["command"],
+			},
+			run: (args) => execBgStart(currentCwd(), args),
+			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "bgWait",
+			namespace: "shell",
+			eager: false,
+			description: "Synchronously wait up to 155s for a bgStart() job without triggering host async <SYSTEM_MESSAGE> cache drops.",
+			signature: "bgWait(jobId: string, opts?: { timeoutMs?: number; maxLines?: number }): Promise<{ jobId: string; running: boolean; ok: boolean; exitCode: number|null; timedOut: boolean; wallMs: number; tail: string[]; logPath: string }>",
+			inputSchema: {
+				type: "object",
+				properties: {
+					jobId: { type: "string" },
+					timeoutMs: { type: "integer", minimum: 200, maximum: 155000 },
+					maxLines: { type: "integer", minimum: 5, maximum: 120 },
+				},
+				required: ["jobId"],
+			},
+			run: (args, ctx) =>
+				execBgWait(
+					args.jobId,
+					{ ...args, timeoutMs: Math.min(Number(args?.timeoutMs) || 140_000, getRemainingMs ? Math.max(500, getRemainingMs() - 4000) : 140_000) },
+					effSignal(ctx.signal),
+				),
+			mapPositional: (jobId, opts) => ({ jobId, ...(isPlainObject(opts) ? opts : {}) }),
+		},
+		{
+			name: "bgStatus",
+			namespace: "shell",
+			eager: false,
+			description: "Check status of one or all bgStart() jobs.",
+			signature: "bgStatus(jobId?: string): object | object[]",
+			inputSchema: {
+				type: "object",
+				properties: { jobId: { type: "string" } },
+			},
+			run: (args) => execBgStatus(args?.jobId),
+			mapPositional: (jobId) => ({ jobId }),
+		},
+		{
+			name: "bgKill",
+			namespace: "shell",
+			eager: false,
+			description: "Terminate a running bgStart() job tree.",
+			signature: "bgKill(jobId: string): Promise<{ jobId: string; killed: boolean }>",
+			inputSchema: {
+				type: "object",
+				properties: { jobId: { type: "string" } },
+				required: ["jobId"],
+			},
+			run: (args) => execBgKill(args?.jobId),
+			mapPositional: (jobId) => ({ jobId }),
 		},
 	];
 

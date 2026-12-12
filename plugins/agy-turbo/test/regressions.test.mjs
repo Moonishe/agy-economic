@@ -542,3 +542,39 @@ test("15. safeSlice small fence cap, decimal error counts, multi-file diff witho
 		await fsp.rm(tmp, { recursive: true, force: true });
 	}
 });
+
+test("16. bgStart/bgWait/bgStatus/bgKill handles >170s builds synchronously without host async notifications", async () => {
+	const { execBgStart, execBgWait, execBgStatus, execBgKill } = await import("../src/tools-local.mjs");
+	const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), "agy-turbo-reg16-"));
+	const logs = [];
+	try {
+		const cmd = `node -e "console.log('BG_START'); setTimeout(() => { console.log('BG_DONE'); process.exit(0); }, 700)"`;
+		const started = await execBgStart(tmp, { command: cmd });
+		logs.push(started.logPath);
+		assert.ok(started.jobId.startsWith("bg-"));
+		assert.equal(started.running, true);
+
+		const st1 = execBgStatus(started.jobId);
+		assert.equal(st1.jobId, started.jobId);
+
+		// Short wait hits timeout while still running, then second wait sees completion
+		const w1 = await execBgWait(started.jobId, { timeoutMs: 200 });
+		assert.equal(w1.timedOut, true);
+		assert.equal(w1.running, true);
+
+		const w2 = await execBgWait(started.jobId, { timeoutMs: 5000 });
+		assert.equal(w2.running, false);
+		assert.equal(w2.ok, true);
+		assert.equal(w2.exitCode, 0);
+		assert.ok(w2.tail.some((l) => l.includes("BG_DONE")), `Expected BG_DONE in ${JSON.stringify(w2.tail)}`);
+
+		// Kill a sleeper job
+		const sleeper = await execBgStart(tmp, { command: `node -e "setTimeout(() => {}, 30000)"` });
+		logs.push(sleeper.logPath);
+		const k = await execBgKill(sleeper.jobId);
+		assert.equal(k.killed, true);
+	} finally {
+		for (const p of logs) await fsp.unlink(p).catch(() => {});
+		await fsp.rm(tmp, { recursive: true, force: true });
+	}
+});

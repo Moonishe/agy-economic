@@ -50,7 +50,17 @@ const raw = await readJson("reports/audit.json");
 return await distill(raw, { sampleSize: 3, maxErrors: 50 });
 ```
 
-## 3. Stateful Pagination Across Calls (`store` / `load`)
+## 3. Long Builds (`>170s`) Without Cache-Breaking `<SYSTEM_MESSAGE>` (`bgStart` / `bgWait`)
+
+For `>170s` builds (`cargo test --workspace`, `tauri build`) that exceed `repl_run_quiet`'s 170s cap, start them via `bgStart()` and poll synchronously with `bgWait()` inside `repl_execute` (keeps host `<SYSTEM_MESSAGE>` at zero):
+
+```js
+// @options: {"timeout_ms": 170000}
+const { jobId } = await bgStart("cargo test --workspace");
+return await bgWait(jobId, { timeoutMs: 145000 }); // if running: true, call bgWait(jobId) next turn
+```
+
+## 4. Stateful Pagination Across Calls (`store` / `load`)
 
 `store()` commits in session memory only when the script exits without error:
 
