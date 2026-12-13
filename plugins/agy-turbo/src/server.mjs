@@ -19,12 +19,12 @@ const EXECUTE_DESCRIPTION = [
 	"Globals (all async — always await): `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
 	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
 	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
-	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), distill(data, opts?), digest(data, opts?), compact(logText, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), bgStart(cmd, opts?)/bgWait(jobId, opts?)/bgStatus(jobId?)/bgKill(jobId) (for >170s builds/tests with 0 async host <SYSTEM_MESSAGE>s), distill(data, opts?), digest(data, opts?), compact(logText, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
 	"tools.<name>(args), ALL_TOOLS, searchTools(q, opts?), describeTool(name), describeNamespace(ns),",
 	"text(val), image(val), console.*, exit(), store(k, v)/load(k),",
 	"mcp.{listServers,connect,disconnect,call,listResources,readResource}.",
 	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences) or raw Python when `lang: \"python\"` (no JS escaping needed).",
-	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `run_command` for >170s). Only text()/console.* or returned output reaches context.',
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `bgStart`+`bgWait` for >170s finite builds/tests). Only text()/console.* or returned output reaches context.',
 ].join(" ");
 
 const SEARCH_DESCRIPTION = [
@@ -34,7 +34,7 @@ const SEARCH_DESCRIPTION = [
 ].join(" ");
 
 const RUN_QUIET_DESCRIPTION =
-	"Run a 10-165s build/test command (incremental cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops. Host MCP hard-times out at 180s: for >170s commands (cargo test --workspace, cargo build --release after clean/Cargo.lock change, tauri build, or reruns whose last wallMs > 120s), use run_command instead.";
+	"Run a 10-165s build/test command (incremental cargo, vitest, tsc, svelte-check) synchronously with auto pwsh/bash detection, stripping compile noise to avoid async run_command <SYSTEM_MESSAGE> cache drops. Host MCP hard-times out at 180s: for >170s finite builds/tests (cargo test --workspace, cargo build --release after clean/Cargo.lock change, tauri build, or reruns whose last wallMs > 120s), use `repl_execute` with `bgStart` + `bgWait` instead of `run_command`.";
 
 let currentRoots = [];
 let defaultCwd = process.cwd();

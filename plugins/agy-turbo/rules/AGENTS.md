@@ -2,7 +2,7 @@
 
 ## 1. Routing & 3rd-Call Rule
 - Use **`mcp_agy-turbo_repl_execute`** (`timeoutMs <= 170000`, pass `toolSummary` + `cwd`) for `>=2` dependent steps, `>=3`-file analysis (stop before a 3rd consecutive `read_file`/`batch_search` turn), AST ops (`astOutline`/`astSearch`/`astRewrite`/`astExtract`), `distill()` on `>2 KB` logs/JSON, UTF-8 `python(...)`, or lazy MCP (`mcp.call`).
-- Use **`mcp_agy-turbo_repl_run_quiet`** for `10–170s` builds/tests (`cargo`, `vitest`, `tsc`, `npm run check/build`). Use `run_command` for `<10s` commands (`WaitMsBeforeAsync: 5000–10000`) or `IsDaemon: true`. Use `mcp_agy-turbo_repl_search_tools` for lazy MCP schemas.
+- Use **`mcp_agy-turbo_repl_run_quiet`** for `10–170s` builds/tests (`cargo`, `vitest`, `tsc`, `npm run check/build`). For `>170s` or unpredictable finite builds/tests/audits, use `repl_execute` with `bgStart` + `bgWait` (logs to file; zero async `<SYSTEM_MESSAGE>` cache drops). Use `run_command` only for `<10s` commands (`WaitMsBeforeAsync: 5000–10000`) or persistent `IsDaemon: true` servers. Use `mcp_agy-turbo_repl_search_tools` for lazy MCP schemas.
 
 ## 2. Context & KV-Cache Hygiene
 - Keep **1 chat = 1 model** (never switch model/effort or toggle Plan Mode mid-session) and avoid backgrounding `<=10s` commands.

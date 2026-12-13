@@ -3525,13 +3525,19 @@ function planHunksForContent(normalizedContent, hunks, displayPath, options = {}
       windowEnd
     ))) {
       const lines = foundOffsets.slice(0, 10).map((o) => formatMatchLineRange(lineStarts, o, normTarget.length, "")).join(", ");
+      const previews = foundOffsets.slice(0, 6).map((o) => {
+        const ln = offsetToLineNumber(lineStarts, o);
+        const lineEnd = normalizedContent.indexOf("\n", o);
+        const rawLine = normalizedContent.slice(o, lineEnd === -1 ? o + 70 : Math.min(lineEnd, o + 70)).trim();
+        return `L${ln}: ${rawLine}`;
+      }).join(" | ");
       if (foundOffsets.length === 1) {
         errors.push(
           `${displayPath} hunk #${idx + 1}: target has overlapping matches (line: ${lines}). Include more surrounding text to make the match unambiguous. Set replaceAll: true only if non-overlapping matches in scope should all change.`
         );
       } else {
         errors.push(
-          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}). Narrow the line bounds or include more surrounding text. Set replaceAll: true only if every match in scope should change.`
+          `${displayPath} hunk #${idx + 1}: target matched ${foundOffsets.length} times (lines: ${lines}; previews: ${previews}). Expand target with 3-5 unique surrounding lines (do not retry identical hunk) or narrow startLine/endLine. Set replaceAll: true only if every match in scope should change.`
         );
       }
       continue;

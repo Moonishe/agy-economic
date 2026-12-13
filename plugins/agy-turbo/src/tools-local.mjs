@@ -2391,15 +2391,15 @@ function buildRunQuietTimeoutHint(command, effTimeout, totalLines, cleanLines) {
 	const cmd = String(command || "");
 	const isCargoTest = /\bcargo\s+(?:\+\S+\s+)?test\b/i.test(cmd);
 	if (isCargoTest && !isNarrowCargoTest(cmd)) {
-		return `Timed out at ${secs}s on full/unfiltered cargo test — narrow scope (e.g. cargo test -p <crate> <test_filter>) or use run_command for full workspace/cold runs`;
+		return `Timed out at ${secs}s on full/unfiltered cargo test — narrow scope (e.g. cargo test -p <crate> <test_filter>) or use bgStart/bgWait in repl_execute for >170s runs`;
 	}
 	if (/\bcargo\s+build\b[^\n]*--release\b|\btauri\s+build\b/i.test(cmd)) {
-		return `Timed out at ${secs}s on release/cold build — use run_command for >170s builds or cargo check -p <crate>`;
+		return `Timed out at ${secs}s on release/cold build — use bgStart/bgWait in repl_execute for >170s builds or cargo check -p <crate>`;
 	}
 	if (totalLines > 0 && cleanLines === 0) {
-		return `Timed out at ${secs}s while compiling/fetching dependencies — rerun via run_command for cold builds or narrow scope (e.g. cargo test -p <crate>)`;
+		return `Timed out at ${secs}s while compiling/fetching dependencies — rerun via bgStart/bgWait in repl_execute for cold builds or narrow scope (e.g. cargo test -p <crate>)`;
 	}
-	return `Timed out at ${secs}s — rerun via run_command or narrow scope (e.g. cargo test -p <crate>)`;
+	return `Timed out at ${secs}s — rerun via bgStart/bgWait in repl_execute or narrow scope (e.g. cargo test -p <crate>)`;
 }
 
 export async function execRunQuiet(
