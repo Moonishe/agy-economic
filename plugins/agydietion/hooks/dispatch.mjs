@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
 	isInvokedDirectly,
@@ -32,6 +33,24 @@ function envBool(name, fallback = false) {
 	return fallback;
 }
 
+function findNearestGitRoot(targetPath, stopAtRoot) {
+	const normStop = path.resolve(stopAtRoot).toLowerCase();
+	let cur = path.dirname(path.resolve(targetPath));
+	while (true) {
+		try {
+			if (fs.existsSync(path.join(cur, ".git"))) return cur;
+		} catch {
+			// Ignore stat errors while walking up
+		}
+		const normCur = cur.toLowerCase();
+		if (normCur === normStop) break;
+		const parent = path.dirname(cur);
+		if (parent === cur || !parent.toLowerCase().startsWith(normStop)) break;
+		cur = parent;
+	}
+	return path.resolve(stopAtRoot);
+}
+
 function resolveWorkspace(payload) {
 	const args = payload?.toolCall?.args || {};
 	const argCwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : typeof args.Cwd === "string" && args.Cwd.trim() ? args.Cwd.trim() : "";
@@ -39,8 +58,14 @@ function resolveWorkspace(payload) {
 	const targetPath = typeof args.Path === "string" && args.Path.trim() ? args.Path.trim() : typeof args.TargetFile === "string" && args.TargetFile.trim() ? args.TargetFile.trim() : "";
 	if (targetPath && Array.isArray(payload?.workspacePaths)) {
 		const normTarget = path.resolve(targetPath).toLowerCase();
-		const matchWs = payload.workspacePaths.find((w) => typeof w === "string" && w.trim() && (normTarget === path.resolve(w).toLowerCase() || normTarget.startsWith(path.resolve(w).toLowerCase() + path.sep)));
-		if (matchWs) return matchWs.trim();
+		const matchWs = payload.workspacePaths.find((w) => {
+			if (typeof w !== "string" || !w.trim()) return false;
+			const rw = path.resolve(w).toLowerCase();
+			return normTarget === rw || normTarget.startsWith(rw + path.sep);
+		});
+		if (matchWs) return findNearestGitRoot(targetPath, matchWs.trim());
+		// Explicit target path outside all workspaces (e.g. brain artifacts / scratch) must NOT stall snapshotting workspacePaths[0]
+		return null;
 	}
 	if (Array.isArray(payload?.workspacePaths) && typeof payload.workspacePaths[0] === "string" && payload.workspacePaths[0].trim()) {
 		return payload.workspacePaths[0].trim();
@@ -92,7 +117,13 @@ function removeTrackedRoots(convId, closedRoots, dataDir) {
 		const raw = readJsonSafe(file, []);
 		const cur = Array.isArray(raw) ? raw : [];
 		const remaining = cur.filter((r) => typeof r === "string" && !closedSet.has(path.resolve(r)));
-		if (remaining.length !== cur.length) {
+		if (remaining.length === 0) {
+			try {
+				fs.unlinkSync(file);
+			} catch {
+				// Ignore cleanup failure
+			}
+		} else if (remaining.length !== cur.length) {
 			writeJsonAtomic(file, remaining);
 		}
 	};

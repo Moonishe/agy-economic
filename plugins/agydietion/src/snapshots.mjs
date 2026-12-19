@@ -17,15 +17,16 @@ import {
 } from "./common.mjs";
 
 export const MAX_FILE_BYTES = 1024 * 1024; // 1 MiB cap for new untracked files (mirrors FreeHand)
+export const MAX_DIR_SCAN_FILES = 500; // Bound per-dir untracked scan so huge cache/audit dirs never stall hooks
 export const GIT_TIMEOUT_MS = 12_000;
 const MAX_CHECKPOINTS_PER_CONV = 60;
 const ABANDONED_OPEN_MS = 2 * 60 * 60 * 1000; // 2 hours
 
-// Anchored build/cache directories at root plus well-known VCS/env dirs anywhere
+// Build/cache/VCS directories ignored anywhere inside the snapshot root (supports nested repos/monorepos)
 const ALWAYS_EXCLUDED = [
 	".git/",
 	"node_modules/",
-	"/target/",
+	"target/",
 	".venv/",
 	"venv/",
 	"__pycache__/",
@@ -34,10 +35,26 @@ const ALWAYS_EXCLUDED = [
 	".next/",
 	".nuxt/",
 	".svelte-kit/",
-	"/dist/",
-	"/build/",
+	"dist/",
+	"build/",
 	"*.pyc",
 ];
+
+const EXCLUDED_DIR_NAMES = new Set([
+	".git",
+	"node_modules",
+	"target",
+	".venv",
+	"venv",
+	"__pycache__",
+	".pytest_cache",
+	".mypy_cache",
+	".next",
+	".nuxt",
+	".svelte-kit",
+	"dist",
+	"build",
+]);
 
 // Disable all in-tree .gitattributes transformations so snapshots capture literal working-tree bytes
 const RAW_ATTRIBUTES = "* -text !eol !filter !working-tree-encoding -ident\n";
@@ -225,52 +242,114 @@ function ensureShadowRepo(store, deadline) {
 }
 
 function findDynamicExcludes(store, deadline) {
-	const out = runGit(store, ["ls-files", "--others", "--exclude-standard", "-z"], { deadline }).stdout;
+	// --directory keeps Git from enumerating 100k+ files inside untracked audit/artifact/nested-repo dirs
+	const out = runGit(store, ["ls-files", "--others", "--exclude-standard", "--directory", "-z"], { deadline }).stdout;
 	const excludePaths = new Set();
-	const checkedDirs = new Map();
 	let skippedLargeCount = 0;
 
-	const findSymlinkAncestor = (rel) => {
-		const parts = rel.split("/");
-		let acc = "";
-		for (let i = 0; i < parts.length - 1; i += 1) {
-			acc = acc ? `${acc}/${parts[i]}` : parts[i];
-			if (!checkedDirs.has(acc)) {
-				let isLink = false;
-				try {
-					isLink = fs.lstatSync(path.join(store.workdir, acc)).isSymbolicLink();
-				} catch {
-					isLink = false;
-				}
-				checkedDirs.set(acc, isLink);
+	const scanUntrackedDir = (dirRel) => {
+		const stack = [dirRel];
+		const childExcludes = [];
+		let visitedFiles = 0;
+		let oversized = false;
+
+		while (stack.length > 0) {
+			if (deadline && deadline - Date.now() < 1000) {
+				oversized = true;
+				break;
 			}
-			if (checkedDirs.get(acc)) return acc;
+			const curRel = stack.pop();
+			const curAbs = path.join(store.workdir, curRel);
+			let entries;
+			try {
+				entries = fs.readdirSync(curAbs, { withFileTypes: true });
+			} catch {
+				continue;
+			}
+			for (const entry of entries) {
+				const name = entry.name;
+				const relPath = `${curRel}/${name}`;
+				const absPath = path.join(curAbs, name);
+				if (entry.isSymbolicLink()) {
+					try {
+						if (fs.statSync(absPath).isDirectory()) childExcludes.push(relPath);
+					} catch {
+						// Ignore broken symlink
+					}
+					continue;
+				}
+				if (entry.isDirectory()) {
+					if (EXCLUDED_DIR_NAMES.has(name)) continue;
+					if (fs.existsSync(path.join(absPath, ".git"))) {
+						childExcludes.push(relPath);
+						continue;
+					}
+					// Double-check NTFS junctions / reparse points via lstatSync on Windows
+					try {
+						if (fs.lstatSync(absPath).isSymbolicLink()) {
+							childExcludes.push(relPath);
+							continue;
+						}
+					} catch {
+						continue;
+					}
+					stack.push(relPath);
+					continue;
+				}
+				if (!entry.isFile()) continue;
+				visitedFiles += 1;
+				if (visitedFiles > MAX_DIR_SCAN_FILES) {
+					oversized = true;
+					break;
+				}
+				try {
+					const st = fs.lstatSync(absPath);
+					if (st.isFile() && st.size > MAX_FILE_BYTES) {
+						childExcludes.push(relPath);
+						skippedLargeCount += 1;
+					}
+				} catch {
+					// Skip vanished file
+				}
+			}
+			if (oversized) break;
 		}
-		return null;
+
+		if (oversized) {
+			excludePaths.add(dirRel);
+			skippedLargeCount += 1;
+			return;
+		}
+		for (const p of childExcludes) excludePaths.add(p);
 	};
 
-	for (const rel of out.split("\0")) {
+	for (const rawRel of out.split("\0")) {
+		if (!rawRel) continue;
+		const isDirEntry = rawRel.endsWith("/");
+		const rel = rawRel.replace(/\/+$/, "");
 		if (!rel) continue;
-		if (rel.endsWith("/")) {
-			// Nested git repository (born or unborn)
-			excludePaths.add(rel.replace(/\/+$/, ""));
-			continue;
-		}
-		const linkDir = findSymlinkAncestor(rel);
-		if (linkDir) {
-			// Exclude NTFS junctions / symlink directories so Git never crawls outside workspace
-			excludePaths.add(linkDir);
-			continue;
-		}
+		const abs = path.join(store.workdir, rel);
+		let st;
 		try {
-			const st = fs.lstatSync(path.join(store.workdir, rel));
-			if (st.isSymbolicLink()) continue;
-			if (st.isFile() && st.size > MAX_FILE_BYTES) {
-				excludePaths.add(rel);
-				skippedLargeCount += 1;
-			}
+			st = fs.lstatSync(abs);
 		} catch {
-			// Skip vanished file
+			continue;
+		}
+		if (st.isSymbolicLink()) {
+			if (isDirEntry || st.isDirectory()) excludePaths.add(rel);
+			continue;
+		}
+		if (isDirEntry || st.isDirectory()) {
+			if (fs.existsSync(path.join(abs, ".git"))) {
+				excludePaths.add(rel);
+				continue;
+			}
+			scanUntrackedDir(rel);
+			continue;
+		}
+		if (st.isFile() && st.size > MAX_FILE_BYTES) {
+			excludePaths.add(rel);
+			skippedLargeCount += 1;
 		}
 	}
 

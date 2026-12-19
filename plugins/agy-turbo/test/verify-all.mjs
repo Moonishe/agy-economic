@@ -863,7 +863,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const outT = JSON.parse(resTimeout.text.slice(resTimeout.text.indexOf("{")));
 		assert.equal(outT.ok, false);
 		assert.equal(outT.timedOut, true);
-		assert.ok(outT.hint && outT.hint.includes("run_command"));
+		assert.ok(outT.hint && outT.hint.includes("bgStart/bgWait"));
 		assert.ok(outT.errors.some((l) => l.includes("Blocking waiting for file lock")));
 		assert.ok(outT.fullOutputPath && (await fsp.stat(outT.fullOutputPath)).isFile());
 		await fsp.rm(outT.fullOutputPath, { force: true });
@@ -913,7 +913,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.ok(Array.isArray(resNoiseTimeout.errors) && resNoiseTimeout.errors.length >= 3, "errors must fall back to allLines when clean is empty");
 		assert.ok(resNoiseTimeout.errors.some((l) => l.includes("Compiling serde")));
 		assert.ok(resNoiseTimeout.errors.some((l) => l.includes("Checking my-crate")));
-		assert.match(resNoiseTimeout.hint || "", /compiling\/fetching dependencies.*run_command/i);
+		assert.match(resNoiseTimeout.hint || "", /compiling\/fetching dependencies.*bgStart\/bgWait/i);
 		if (resNoiseTimeout.fullOutputPath) await fsp.rm(resNoiseTimeout.fullOutputPath, { force: true });
 
 		// Exit 0 with ONLY noise lines -> summary must NOT be empty
@@ -940,7 +940,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		});
 		assert.equal(resCargoHint.ok, false);
 		assert.equal(resCargoHint.timedOut, true);
-		assert.match(resCargoHint.hint || "", /full\/unfiltered cargo test.*cargo test -p <crate>.*run_command/i);
+		assert.match(resCargoHint.hint || "", /full\/unfiltered cargo test.*cargo test -p <crate>.*bgStart\/bgWait/i);
 		if (resCargoHint.fullOutputPath) await fsp.rm(resCargoHint.fullOutputPath, { force: true });
 
 		// cargo test --lib --quiet 2>&1 (shell redirection, no test filter) -> still counts as full/unfiltered cargo test
@@ -1160,6 +1160,23 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /KV-cache dropped \(115K -> 5K/);
 		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /idle gap ~8m/i);
 
+		// Case A2: 3-minute gap (< 5m TTL) must NOT falsely blame idle gap TTL eviction
+		const convShort = "conv-short-gap";
+		const shortTranscript = path.join(tmpRoot, "short-gap.jsonl");
+		await fsp.writeFile(
+			shortTranscript,
+			`${JSON.stringify({ step_index: 30, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-04T11:00:00Z", input_tokens: 5000, cache_read_tokens: 110000 })}\n`,
+			"utf8",
+		);
+		runContextGuard(JSON.stringify({ conversationId: convShort, transcriptPath: shortTranscript, initialNumSteps: 30 }), env);
+		await fsp.appendFile(
+			shortTranscript,
+			`${JSON.stringify({ step_index: 31, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", created_at: "2026-12-04T11:03:00Z", input_tokens: 115000, cache_read_tokens: 0 })}\n`,
+			"utf8",
+		);
+		const rShort = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convShort, transcriptPath: shortTranscript, initialNumSteps: 31 }), env).stdout);
+		assert.doesNotMatch(rShort.injectSteps[0].systemMessage.systemMessage, /idle gap ~3m/i);
+
 		// Case B: Compaction (200K -> 70K, cache 195K -> 10K) must NOT trigger sharp-drop diagnostic
 		const convCompact = "conv-compact-no-drop";
 		const compactTranscript = path.join(tmpRoot, "compact-no-drop.jsonl");
@@ -1179,26 +1196,31 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.deepEqual(rCompact, {}, "Compaction must not trigger sharp-drop or collapse diagnostics");
 	});
 
-	await test("12. pruneTempOverflowDir removes >24h overflow files while preserving fresh and unrelated files", async () => {
+	await test("12. pruneTempOverflowDir removes >24h overflow files (including bg-*.log) while preserving fresh and unrelated files", async () => {
 		const ovDir = path.join(tmpRoot, "overflow-prune");
 		await fsp.mkdir(ovDir, { recursive: true });
 		const staleOut = path.join(ovDir, "out-1000-abc123.txt");
 		const staleCmd = path.join(ovDir, "cmd-1000-def456.log");
+		const staleBg = path.join(ovDir, "bg-1000-xyz999.log");
 		const freshOut = path.join(ovDir, "out-2000-ghi789.txt");
+		const freshBg = path.join(ovDir, "bg-2000-live01.log");
 		const unrelated = path.join(ovDir, "keep-me.json");
 		await fsp.writeFile(staleOut, "old", "utf8");
 		await fsp.writeFile(staleCmd, "old", "utf8");
+		await fsp.writeFile(staleBg, "old-bg", "utf8");
 		await fsp.writeFile(freshOut, "fresh", "utf8");
+		await fsp.writeFile(freshBg, "fresh-bg", "utf8");
 		await fsp.writeFile(unrelated, "{}", "utf8");
 		const oldTime = new Date(Date.now() - 26 * 60 * 60 * 1000);
 		await fsp.utimes(staleOut, oldTime, oldTime);
 		await fsp.utimes(staleCmd, oldTime, oldTime);
+		await fsp.utimes(staleBg, oldTime, oldTime);
 
 		const res = await pruneTempOverflowDir(ovDir, { maxAgeMs: 24 * 60 * 60 * 1000, maxFiles: 10 });
-		assert.equal(res.pruned, 2);
-		assert.equal(res.remaining, 1);
+		assert.equal(res.pruned, 3);
+		assert.equal(res.remaining, 2);
 		const left = (await fsp.readdir(ovDir)).sort();
-		assert.deepEqual(left, ["keep-me.json", "out-2000-ghi789.txt"]);
+		assert.deepEqual(left, ["bg-2000-live01.log", "keep-me.json", "out-2000-ghi789.txt"]);
 	});
 
 	await test("13. Plugin manifest, skill frontmatter, and rules byte budget validation", async () => {

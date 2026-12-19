@@ -57,7 +57,7 @@ function formatValue(val) {
 
 const OVERFLOW_TTL_MS = 24 * 60 * 60 * 1000;
 const OVERFLOW_MAX_FILES = 200;
-const OVERFLOW_FILE_RX = /^(?:(?:out|cmd)-.+\.(?:txt|log)|spool-.+\.tmp)$/;
+const OVERFLOW_FILE_RX = /^(?:(?:out|cmd|bg)-.+\.(?:txt|log)|spool-.+\.tmp)$/;
 
 export async function pruneTempOverflowDir(
 	dir = path.join(os.tmpdir(), "agy-turbo"),

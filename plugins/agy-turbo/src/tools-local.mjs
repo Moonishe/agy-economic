@@ -1582,6 +1582,7 @@ function stripAnsi(text) {
 }
 
 const ERROR_LINE_RX = /(?:\b(?:error|exception|traceback|fatal|panic|err!|syntaxerror|typeerror|referenceerror)\b|(?<!\b0\s+)\bfail(?:ed|ure)?\b)/i;
+const PASSING_TEST_LINE_RX = /^\s*(?:[✓✔√]|PASS\b|ok\s+\d+\b|ℹ\s+pass\b)/;
 
 const DISTILL_WRAPPER_KEYS = new Set(["data", "sampleSize", "maxErrors"]);
 
@@ -2436,11 +2437,12 @@ export async function execRunQuiet(
 	const picked = [];
 	const seen = new Set();
 	for (let i = 0; i < clean.length && picked.length < cap; i++) {
+		if (PASSING_TEST_LINE_RX.test(clean[i])) continue;
 		if (ERROR_LINE_RX.test(clean[i]) || /^\s*(?:error\[E\d+\]|warning\[|-->|FAIL\b|✗|×|Blocking waiting for file lock)/.test(clean[i])) {
 			const start = Math.max(0, i - 1);
 			const end = Math.min(clean.length - 1, i + 3);
 			for (let j = start; j <= end && picked.length < cap; j++) {
-				if (!seen.has(j)) {
+				if (!seen.has(j) && (j === i || !PASSING_TEST_LINE_RX.test(clean[j]))) {
 					seen.add(j);
 					picked.push(clean[j].slice(0, 260));
 				}

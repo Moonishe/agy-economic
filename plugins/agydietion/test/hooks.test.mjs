@@ -197,6 +197,66 @@ test("hooks: PreInvocation rehydrates on same-model compaction, skips on model s
 	}
 });
 
+test("hooks: out-of-workspace Path skips snapshot, nested git repo targeted directly, empty open-roots cleaned up", () => {
+	const parent = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-parent-"));
+	const outside = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-outside-"));
+	const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-route-data-"));
+	try {
+		const nested = path.join(parent, "nested-app");
+		fs.mkdirSync(nested, { recursive: true });
+		spawnSync("git", ["init", "-q"], { cwd: nested, windowsHide: true });
+		fs.writeFileSync(path.join(parent, "parent.txt"), "p\n", "utf8");
+		fs.writeFileSync(path.join(nested, "app.ts"), "export const v = 1;\n", "utf8");
+
+		// 1. Writing an artifact outside workspacePaths must NOT snapshot parent
+		const outRes = dispatchHook(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-route",
+				workspacePaths: [parent],
+				stepIdx: 1,
+				toolCall: { name: "write_file", args: { Path: path.join(outside, "plan.md") } },
+			},
+			{ dataDir },
+		);
+		assert.equal(outRes.decision, "allow");
+		assert.equal(listCheckpoints(parent, "conv-route", { dataDir }).entries.length, 0);
+
+		// 2. Editing a file inside nested git repo snapshots nested-app, NOT parent
+		dispatchHook(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-route",
+				workspacePaths: [parent],
+				stepIdx: 2,
+				toolCall: { name: "edit_file", args: { Path: path.join(nested, "app.ts") } },
+			},
+			{ dataDir },
+		);
+		fs.writeFileSync(path.join(nested, "app.ts"), "export const v = 2;\n", "utf8");
+		dispatchHook(
+			{
+				hookEventName: "Stop",
+				conversationId: "conv-route",
+				workspacePaths: [parent],
+				fullyIdle: true,
+				terminationReason: "NO_TOOL_CALL",
+			},
+			{ dataDir },
+		);
+		assert.equal(listCheckpoints(parent, "conv-route", { dataDir }).entries.length, 0);
+		assert.equal(listCheckpoints(nested, "conv-route", { dataDir }).entries.length, 1);
+
+		// 3. Empty open-roots tracking file must be removed on Stop
+		const trackedFile = path.join(dataDir, "open-roots", "conv-route.json");
+		assert.equal(fs.existsSync(trackedFile), false);
+	} finally {
+		fs.rmSync(parent, { recursive: true, force: true });
+		fs.rmSync(outside, { recursive: true, force: true });
+		fs.rmSync(dataDir, { recursive: true, force: true });
+	}
+});
+
 test("hooks: cross-repo toolCall.args.cwd creates and closes snapshot in B, and verify stops at user boundary", () => {
 	const wsA = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-wsA-"));
 	const wsB = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-wsB-"));

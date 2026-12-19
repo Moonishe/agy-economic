@@ -225,6 +225,48 @@ test("snapshots: leaf symlink cannot overwrite external file; refuses unsafe roo
 	}
 });
 
+test("snapshots: nested target/dist/build excluded and oversized untracked dir skipped without hanging", () => {
+	const ws = makeTempDir("agydietion-bigdir-");
+	const dataDir = makeTempDir("agydietion-bigdir-data-");
+	try {
+		fs.writeFileSync(path.join(ws, "main.js"), "v1\n", "utf8");
+		// Nested build/cache dirs must be excluded even outside root
+		for (const relDir of ["app/target/debug", "app/dist", "app/build"]) {
+			fs.mkdirSync(path.join(ws, relDir), { recursive: true });
+			fs.writeFileSync(path.join(ws, relDir, "artifact.bin"), "build-output\n", "utf8");
+		}
+		// Small untracked dir (< 500 files) MUST still be captured and undone
+		fs.mkdirSync(path.join(ws, "small-dir"), { recursive: true });
+		fs.writeFileSync(path.join(ws, "small-dir", "note.txt"), "keep-v1\n", "utf8");
+		// Oversized untracked dir (> 500 files) MUST be skipped as a whole
+		const bigDir = path.join(ws, "audit-huge");
+		fs.mkdirSync(bigDir, { recursive: true });
+		for (let i = 0; i < 510; i += 1) {
+			fs.writeFileSync(path.join(bigDir, `f-${i}.txt`), "x\n", "utf8");
+		}
+
+		const cp = ensureTurnCheckpoint(ws, "conv-big", { label: "edit_file", dataDir });
+		assert.ok(cp.entry.skippedLargeCount >= 1);
+
+		fs.writeFileSync(path.join(ws, "main.js"), "v2\n", "utf8");
+		fs.writeFileSync(path.join(ws, "small-dir", "note.txt"), "keep-v2\n", "utf8");
+		fs.writeFileSync(path.join(ws, "app", "dist", "artifact.bin"), "build-output-v2\n", "utf8");
+		fs.writeFileSync(path.join(bigDir, "f-0.txt"), "changed\n", "utf8");
+
+		closeTurnCheckpoint(ws, "conv-big", { dataDir });
+		const u = undoCheckpoint(ws, "conv-big", { dryRun: false, dataDir });
+		assert.equal(u.applied, true);
+		assert.equal(fs.readFileSync(path.join(ws, "main.js"), "utf8"), "v1\n");
+		assert.equal(fs.readFileSync(path.join(ws, "small-dir", "note.txt"), "utf8"), "keep-v1\n");
+		// Excluded nested build output and oversized audit dir stay untouched
+		assert.equal(fs.readFileSync(path.join(ws, "app", "dist", "artifact.bin"), "utf8"), "build-output-v2\n");
+		assert.equal(fs.readFileSync(path.join(bigDir, "f-0.txt"), "utf8"), "changed\n");
+	} finally {
+		fs.rmSync(ws, { recursive: true, force: true });
+		fs.rmSync(dataDir, { recursive: true, force: true });
+	}
+});
+
 test("common: withLockSync preserves live-PID lock even past staleMs", () => {
 	const dir = makeTempDir("agydietion-lock-");
 	const lockDir = path.join(dir, "test.lock");

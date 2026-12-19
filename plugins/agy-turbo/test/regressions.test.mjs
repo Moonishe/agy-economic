@@ -186,6 +186,22 @@ test("6. runQuiet() exposes fullOutputPath on 2 MiB success and preserves full >
 		const okLog = await fsp.readFile(resOk.fullOutputPath, "utf8");
 		assert.ok(okLog.includes("FINAL_OK_SENTINEL"));
 
+		// Failing vitest-style run must NOT pollute errors with passing ✓ lines mentioning "error"
+		const vitestScript = path.join(tmp, "vitest-like.mjs");
+		await fsp.writeFile(
+			vitestScript,
+			`console.log("   ✓ opens unscoped history on discovery error 120ms");
+console.log("   ✓ preserves target across timeout and error retry 90ms");
+console.log("   × rejects invalid state cleanly 15ms");
+console.log("AssertionError: expected true to be false");
+process.exit(1);`,
+			"utf8",
+		);
+		const resVitest = await execRunQuiet(tmp, { command: `node "${vitestScript}"`, shell: "pwsh" });
+		assert.equal(resVitest.ok, false);
+		assert.ok(resVitest.errors.every((l) => !/^\s*[✓✔√]/.test(l)), `passing line leaked into errors: ${JSON.stringify(resVitest.errors)}`);
+		assert.ok(resVitest.errors.some((l) => l.includes("AssertionError")));
+
 		// >18 MiB failing command -> ok: false + fullOutputPath with >18 MiB and FINAL_FAIL_SENTINEL
 		const failScript = path.join(tmp, "emit-18m-fail.mjs");
 		await fsp.writeFile(

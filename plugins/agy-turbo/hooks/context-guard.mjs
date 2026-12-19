@@ -211,8 +211,8 @@ function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapM
 			en: `model switch (${switchFromModel} -> ${switchToModel})`,
 		};
 	}
-	if (gapMs >= 120_000) {
-		const mins = Math.max(2, Math.round(gapMs / 60_000));
+	if (gapMs >= 300_000) {
+		const mins = Math.max(5, Math.round(gapMs / 60_000));
 		return {
 			ru: `возможная пауза ~${mins} мин / истечение TTL кэша`,
 			en: `possible idle gap ~${mins}m / cache TTL eviction`,
