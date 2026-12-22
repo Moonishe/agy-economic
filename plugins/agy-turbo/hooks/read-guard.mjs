@@ -268,7 +268,7 @@ async function main() {
 			const isExempt = EXEMPT_BASENAMES.has(base) || EXEMPT_EXTS.has(ext);
 			if (!isExempt) {
 				if (e > 0 && e - s + 1 > maxRange) {
-					const cappedWideEnd = Math.min(s + 299, s + maxRange - 1);
+					const cappedWideEnd = s + maxRange - 1;
 					process.stdout.write(
 						`${JSON.stringify({ decision: "allow", overwrite: { StartLine: s, EndLine: cappedWideEnd } })}\n`,
 					);

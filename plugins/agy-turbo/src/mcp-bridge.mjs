@@ -118,7 +118,10 @@ export class McpBridge {
 			options.pluginDataRoot !== undefined
 				? options.pluginDataRoot
 				: path.join(home, ".gemini", "antigravity", "plugin_data");
-		this.cacheDir = options.cacheDir ?? path.join(home, ".gemini", "antigravity", "mcp");
+		this.cacheDir =
+			options.cacheDir !== undefined
+				? options.cacheDir
+				: path.join(home, ".gemini", "antigravity", "mcp");
 
 		this.servers = new Map();
 		this.aliases = new Map();
@@ -232,7 +235,7 @@ export class McpBridge {
 			}
 		}
 
-		if (fs.existsSync(this.cacheDir)) {
+		if (this.cacheDir && fs.existsSync(this.cacheDir)) {
 			let folders = [];
 			try {
 				folders = fs.readdirSync(this.cacheDir, { withFileTypes: true });

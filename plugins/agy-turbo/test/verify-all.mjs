@@ -317,9 +317,9 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const rExplicit = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 50, EndLine: 120 } } }));
 		assert.deepEqual(JSON.parse(rExplicit.stdout), { decision: "allow" });
 
-		// Wide explicit range (e - s + 1 > 400, e.g. 1..401 = 401 lines) -> capped to s..s+299
+		// Wide explicit range (e - s + 1 > 400, e.g. 1..401 = 401 lines) -> capped to s..s+maxRange-1 (400)
 		const rWide = runHook(JSON.stringify({ toolCall: { name: "read_file", args: { Path: bigTxt, StartLine: 1, EndLine: 401 } } }));
-		assert.deepEqual(JSON.parse(rWide.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 300 } });
+		assert.deepEqual(JSON.parse(rWide.stdout), { decision: "allow", overwrite: { StartLine: 1, EndLine: 400 } });
 
 		// StartLine-only read on 500-line file (totalLines - s + 1 >= 400) -> capped to s + 399
 		const big500 = path.join(workDir, "huge500.txt");
@@ -430,7 +430,10 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			env,
 		);
 		const out2 = JSON.parse(rWarn2.stdout);
-		assert.equal(out2.injectSteps[0].systemMessage.systemMessage, "");
+		assert.equal(
+			out2.injectSteps[0].systemMessage.systemMessage,
+			"[context-guard] Context >=218K: save a compact working anchor in agydietion scratchpad before compaction and suggest /compact.",
+		);
 		assert.match(out2.injectSteps[0].systemMessage.metadata.user_markdown, /290K/);
 
 		// Sudden KV-cache collapse on separate conversation (>=50K & <30% cache) -> fires collapse banner once per 10 steps
@@ -890,6 +893,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		const resOrphan = await execRunQuiet(workDir, {
 			command: "sleep 8 & echo orphan-ok; wait",
 			timeoutMs: 900,
+			shell: "bash",
 		});
 		assert.equal(resOrphan.ok, false);
 		assert.equal(resOrphan.timedOut, true);
@@ -1160,7 +1164,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /KV-cache dropped \(115K -> 5K/);
 		assert.match(r5.injectSteps[0].systemMessage.systemMessage, /idle gap ~8m/i);
 
-		// Case A2: 3-minute gap (< 5m TTL) must NOT falsely blame idle gap TTL eviction
+		// Case A2: 3-minute gap (>= 2m idle TTL threshold) detects idle gap ~3m
 		const convShort = "conv-short-gap";
 		const shortTranscript = path.join(tmpRoot, "short-gap.jsonl");
 		await fsp.writeFile(
@@ -1175,7 +1179,7 @@ print(json.dumps({"arg": sys.argv[1]}, ensure_ascii=False))
 			"utf8",
 		);
 		const rShort = JSON.parse(runContextGuard(JSON.stringify({ conversationId: convShort, transcriptPath: shortTranscript, initialNumSteps: 31 }), env).stdout);
-		assert.doesNotMatch(rShort.injectSteps[0].systemMessage.systemMessage, /idle gap ~3m/i);
+		assert.match(rShort.injectSteps[0].systemMessage.systemMessage, /idle gap ~3m/i);
 
 		// Case B: Compaction (200K -> 70K, cache 195K -> 10K) must NOT trigger sharp-drop diagnostic
 		const convCompact = "conv-compact-no-drop";

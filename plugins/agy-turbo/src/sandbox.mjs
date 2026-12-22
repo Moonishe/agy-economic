@@ -8,14 +8,14 @@ import {
 	parseCodemodeSource,
 } from "@earendil-works/pi-codemode";
 import { formatSmartOverflow } from "./digest.mjs";
-import { buildLocalTools } from "./tools-local.mjs";
+import { buildLocalTools, getActiveBgLogPaths } from "./tools-local.mjs";
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 const HEAVY_DEFAULT_TIMEOUT_MS = 170_000;
 const MAX_TIMEOUT_MS = 170_000;
 const HEAVY_CODE_RX = /\b(?:runQuiet|cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test|external-models|ask_external_model|start_external_task|get_external_task|wait_external_tasks|manage_external_session)\b/;
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
-const MAX_OUTPUT_CHARS_CAP = 24_000;
+const MAX_OUTPUT_CHARS_CAP = 9_000;
 const MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
 // Pre-warm QuickJS WASM compilation in the background; retryable on transient failure.
@@ -61,7 +61,7 @@ const OVERFLOW_FILE_RX = /^(?:(?:out|cmd|bg)-.+\.(?:txt|log)|spool-.+\.tmp)$/;
 
 export async function pruneTempOverflowDir(
 	dir = path.join(os.tmpdir(), "agy-turbo"),
-	{ maxAgeMs = OVERFLOW_TTL_MS, maxFiles = OVERFLOW_MAX_FILES, now = Date.now() } = {},
+	{ maxAgeMs = OVERFLOW_TTL_MS, maxFiles = OVERFLOW_MAX_FILES, now = Date.now(), protectedPaths } = {},
 ) {
 	let entries;
 	try {
@@ -69,11 +69,30 @@ export async function pruneTempOverflowDir(
 	} catch {
 		return { pruned: 0, remaining: 0 };
 	}
+	const protectedSet = getActiveBgLogPaths();
+	if (protectedPaths) {
+		for (const p of protectedPaths) {
+			if (!p) continue;
+			const resolved = path.resolve(String(p));
+			protectedSet.add(process.platform === "win32" ? resolved.toLowerCase() : resolved);
+			protectedSet.add(path.basename(resolved).toLowerCase());
+		}
+	}
+	const isProtected = (fp, name) => {
+		const resolved = path.resolve(fp);
+		const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+		return protectedSet.has(key) || protectedSet.has(name.toLowerCase());
+	};
 	const kept = [];
+	let protectedCount = 0;
 	let pruned = 0;
 	for (const name of entries) {
 		if (!OVERFLOW_FILE_RX.test(name)) continue;
 		const fp = path.join(dir, name);
+		if (isProtected(fp, name)) {
+			protectedCount += 1;
+			continue;
+		}
 		try {
 			const st = await fsp.stat(fp);
 			if (!st.isFile()) continue;
@@ -91,7 +110,7 @@ export async function pruneTempOverflowDir(
 			// Ignore per-file stat errors
 		}
 	}
-	let remaining = kept.length;
+	let remaining = kept.length + protectedCount;
 	if (maxFiles > 0 && kept.length > maxFiles) {
 		kept.sort((a, b) => a.mtimeMs - b.mtimeMs);
 		const excess = kept.slice(0, kept.length - maxFiles);
@@ -132,10 +151,24 @@ async function truncateWithOverflow(text, maxChars) {
 }
 
 export class CodeModeRunner {
-	constructor({ mcpBridge, searchEngine, getDefaultCwd }) {
+	constructor({
+		mcpBridge,
+		searchEngine,
+		getDefaultCwd,
+		defaultTimeoutMs = DEFAULT_TIMEOUT_MS,
+		heavyDefaultTimeoutMs = HEAVY_DEFAULT_TIMEOUT_MS,
+		maxTimeoutMs = MAX_TIMEOUT_MS,
+		defaultMaxOutputChars = DEFAULT_MAX_OUTPUT_CHARS,
+		maxOutputCharsCap = MAX_OUTPUT_CHARS_CAP,
+	}) {
 		this.mcpBridge = mcpBridge;
 		this.searchEngine = searchEngine;
 		this.getDefaultCwd = getDefaultCwd ?? (() => process.cwd());
+		this.defaultTimeoutMs = defaultTimeoutMs;
+		this.heavyDefaultTimeoutMs = heavyDefaultTimeoutMs;
+		this.maxTimeoutMs = maxTimeoutMs;
+		this.defaultMaxOutputChars = defaultMaxOutputChars;
+		this.maxOutputCharsCap = maxOutputCharsCap;
 		this.store = {};
 	}
 
@@ -207,24 +240,25 @@ export class CodeModeRunner {
 			const rawTimeout = pyOptions.timeout_ms ?? pyOptions.timeoutMs ?? timeoutMs;
 			const parsedTimeout = rawTimeout !== undefined && rawTimeout !== null && rawTimeout !== "" ? Number(rawTimeout) : NaN;
 			const effectiveTimeoutMs = Math.min(
-				MAX_TIMEOUT_MS,
-				Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : DEFAULT_TIMEOUT_MS),
+				this.maxTimeoutMs,
+				Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : this.defaultTimeoutMs),
 			);
 			const deadlineMs = startedAt + effectiveTimeoutMs;
-			let charLimit = DEFAULT_MAX_OUTPUT_CHARS;
+			let charLimit = this.defaultMaxOutputChars;
 			const optTok = Number(pyOptions.max_output_tokens ?? pyOptions.maxOutputTokens);
 			if (Number.isFinite(optTok) && optTok > 0) {
-				charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, optTok * 4));
+				charLimit = Math.min(this.maxOutputCharsCap, Math.max(120, optTok * 4));
 			} else {
 				const parsedLimit = Number(maxOutputChars);
 				if (Number.isFinite(parsedLimit) && parsedLimit > 0) {
-					charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, parsedLimit));
+					charLimit = Math.min(this.maxOutputCharsCap, Math.max(120, parsedLimit));
 				}
 			}
 
 			const { specs } = buildLocalTools(() => activeCwd, {
 				getRemainingMs: () => Math.max(1000, deadlineMs - Date.now()),
 				getAbortSignal: () => signal,
+				maxTimeoutMs: this.maxTimeoutMs,
 			});
 			const pySpec = specs.find((s) => s.name === "python");
 			if (!pySpec) {
@@ -300,28 +334,29 @@ export class CodeModeRunner {
 			};
 		}
 
-		const fallbackTimeoutMs = HEAVY_CODE_RX.test(parsed.code) ? HEAVY_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS;
+		const fallbackTimeoutMs = HEAVY_CODE_RX.test(parsed.code) ? this.heavyDefaultTimeoutMs : this.defaultTimeoutMs;
 		const rawTimeout = parsed.options.timeoutMs ?? timeoutMs;
 		const parsedTimeout = rawTimeout !== undefined && rawTimeout !== null && rawTimeout !== "" ? Number(rawTimeout) : NaN;
 		const effectiveTimeoutMs = Math.min(
-			MAX_TIMEOUT_MS,
+			this.maxTimeoutMs,
 			Math.max(100, Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : fallbackTimeoutMs),
 		);
 		const deadlineMs = Date.now() + effectiveTimeoutMs;
 
-		let charLimit = DEFAULT_MAX_OUTPUT_CHARS;
+		let charLimit = this.defaultMaxOutputChars;
 		if (parsed.options.maxOutputTokens !== undefined) {
 			const tok = Number(parsed.options.maxOutputTokens);
 			if (Number.isFinite(tok) && tok > 0) {
-				charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, tok * 4));
+				charLimit = Math.min(this.maxOutputCharsCap, Math.max(120, tok * 4));
 			}
 		} else if (Number.isFinite(Number(maxOutputChars)) && Number(maxOutputChars) > 0) {
-			charLimit = Math.min(MAX_OUTPUT_CHARS_CAP, Math.max(120, Number(maxOutputChars)));
+			charLimit = Math.min(this.maxOutputCharsCap, Math.max(120, Number(maxOutputChars)));
 		}
 
 		const { tools: localTools, globals: localGlobals } = buildLocalTools(() => activeCwd, {
 			getRemainingMs: () => Math.max(1000, deadlineMs - Date.now()),
 			getAbortSignal: () => signal,
+			maxTimeoutMs: this.maxTimeoutMs,
 		});
 		const dynamicMcpTools = this.mcpBridge.getDynamicTools();
 
@@ -420,8 +455,8 @@ export class CodeModeRunner {
 		});
 
 		const wrappedCode = parsed.code.startsWith("\n")
-			? `${DOLLAR_PRELUDE}${parsed.code}`
-			: `${DOLLAR_PRELUDE} ${parsed.code}`;
+			? `${DOLLAR_PRELUDE}{\n${parsed.code}\n}`
+			: `${DOLLAR_PRELUDE}{ ${parsed.code}\n}`;
 
 		let result;
 		try {

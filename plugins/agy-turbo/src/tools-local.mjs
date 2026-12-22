@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { compactLog, smartDigest } from "./digest.mjs";
+import { compactLog, smartDigest, stripAnsiAndProgress } from "./digest.mjs";
 
 const DEFAULT_READ_MAX_BYTES = 512 * 1024;
 const MAX_SHELL_OUTPUT_BYTES = 1024 * 1024;
@@ -1513,11 +1513,16 @@ async function execPwsh(defaultCwd, input, signal) {
 		...(isPlainObject(input.env) ? input.env : {}),
 	};
 	const wrapped = `$ProgressPreference = 'SilentlyContinue'; $__u8 = New-Object System.Text.UTF8Encoding($false); [Console]::OutputEncoding = $__u8; [Console]::InputEncoding = $__u8; $OutputEncoding = $__u8;\n${command}`;
-	return runSpawnedProcess(
+	const res = await runSpawnedProcess(
 		findPwshBinary(),
 		["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", wrapped],
 		{ cwd, env, timeoutMs, signal, partialOnTimeout: Boolean(input.partialOnTimeout) },
 	);
+	return {
+		...res,
+		stdout: stripAnsi(res.stdout),
+		stderr: stripAnsi(res.stderr),
+	};
 }
 
 async function execPython(defaultCwd, input, signal) {
@@ -1907,7 +1912,24 @@ async function execAstScan(cwd, { ruleYaml, path: targetPath = ".", limit = 100,
 
 const NOISE_BUILD_LINE_RX = /^\s*(?:Compiling|Downloading|Downloaded|Fetching|Updating|Fresh|Checking|Locking|Adding|Removing)\b|^\s*[.i]+(?:\s+\d+\/\d+)?\s*$/;
 const PWSH_SYNTAX_RX = /(?:\$env:|\$LASTEXITCODE|\bSet-Location\b|\bGet-ChildItem\b|\bSelect-Object\b|\bSelect-String\b|\bRemove-Item\b|\bWrite-Host\b|\bJoin-Path\b|\bTest-Path\b|@\s*['"])/i;
+const POSIX_ONLY_SYNTAX_RX =
+	/(?:^|\n)\s*(?:#!\/|set\s+-[a-zA-Z]*[euo]|export\s+[A-Za-z_][A-Za-z0-9_]*=|unset\s+|source\s+)|(?:^|\n|;)\s*(?:rm|ls|cp|mv)\s+-[a-zA-Z]|(?:^|\n|;)\s*[A-Za-z_]\w*=\S*\s+\S|<<-?\s*['"]?[A-Za-z_][A-Za-z0-9_]*['"]?|\/dev\/null|\|\s*(?:head|tail|grep|wc|sed|awk|xargs|sort|cut)\b|&&|\|\||(?<![&>])\s&\s*(?:$|[\n;]|echo\b|wait\b)/;
+const HEAVY_SHELL_CMD_RX = /\b(?:cargo|tauri|vitest|svelte-check|npm\s+(?:run|test)|pnpm|yarn|tsc|bun|pytest|go\s+test)\b/i;
 const DOC_OR_ATTR_LINE_RX = /^(?:#\[|\/\/\/|\/\/!|\/\*\*|\*\/|\*(?:\s|$)|@(?!import\b|media\b|keyframes\b|layer\b)[A-Za-z_])/;
+
+export function selectUsePwsh(shellMode, command, hasGitBash = Boolean(findGitBash()), platform = process.platform) {
+	const mode = String(shellMode || "auto").toLowerCase();
+	if (mode === "pwsh") return true;
+	if (!hasGitBash) return true;
+	if (mode === "bash") return false;
+	if (platform === "win32") {
+		const cmd = String(command || "");
+		if (PWSH_SYNTAX_RX.test(cmd)) return true;
+		if (POSIX_ONLY_SYNTAX_RX.test(cmd)) return false;
+		return true;
+	}
+	return false;
+}
 
 function extractTraitFromImplSignature(sig) {
 	if (typeof sig !== "string") return "";
@@ -2163,6 +2185,17 @@ function isNarrowCargoTest(cmd) {
 const bgJobs = new Map();
 const BG_MAX_JOBS = 30;
 
+export function getActiveBgLogPaths() {
+	const active = new Set();
+	for (const job of bgJobs.values()) {
+		if (!job.done && job.logPath) {
+			active.add(normalizeCandidateKey(job.logPath));
+			active.add(path.basename(job.logPath).toLowerCase());
+		}
+	}
+	return active;
+}
+
 function readBgLogTail(logPath, maxTailBytes = 256 * 1024) {
 	try {
 		const st = fs.statSync(logPath);
@@ -2206,10 +2239,7 @@ export async function execBgStart(cwd, { command, cwd: subCwd, env, shell = "aut
 	}
 	const shellMode = String(shell || "auto").toLowerCase();
 	const gitBash = findGitBash();
-	const usePwsh =
-		shellMode === "pwsh" ||
-		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(command)) ||
-		!gitBash;
+	const usePwsh = selectUsePwsh(shellMode, command, Boolean(gitBash));
 	const executable = usePwsh ? findPwshBinary() : gitBash;
 	const shellArgs = usePwsh
 		? ["-NoProfile", "-NonInteractive", "-Command", command]
@@ -2405,18 +2435,16 @@ function buildRunQuietTimeoutHint(command, effTimeout, totalLines, cleanLines) {
 
 export async function execRunQuiet(
 	cwd,
-	{ command, cwd: subCwd, timeoutMs = 165_000, env, maxLines = 35, shell = "auto" } = {},
+	{ command, cwd: subCwd, timeoutMs = 165_000, env, maxLines = 35, shell = "auto", maxTimeoutMs = 170_000 } = {},
 	signal,
 ) {
-	const effTimeout = Math.max(1000, Math.min(Number(timeoutMs) || 165_000, 170_000));
+	const hardCap = Math.max(1000, Number(maxTimeoutMs) || 170_000);
+	const effTimeout = Math.max(1000, Math.min(Number(timeoutMs) || Math.min(165_000, hardCap), hardCap));
 	const shellMode = String(shell || "auto").toLowerCase();
-	const usePwsh =
-		shellMode === "pwsh" ||
-		(shellMode === "auto" && process.platform === "win32" && PWSH_SYNTAX_RX.test(String(command || ""))) ||
-		!findGitBash();
+	const usePwsh = selectUsePwsh(shellMode, command, Boolean(findGitBash()));
 	const runner = usePwsh ? execPwsh : execBash;
 	const res = await runner(cwd, { command, cwd: subCwd, timeoutMs: effTimeout, env, partialOnTimeout: true }, signal);
-	const combined = stripAnsi([res.stdout, res.stderr].filter(Boolean).join("\n")).replace(/\r\n/g, "\n");
+	const combined = stripAnsiAndProgress([res.stdout, res.stderr].filter(Boolean).join("\n"));
 	const allLines = combined.split("\n").filter((l) => l.trim() !== "");
 	const clean = allLines.filter((l) => !NOISE_BUILD_LINE_RX.test(l));
 	const cap = Math.max(5, Math.min(Number(maxLines) || 35, 120));
@@ -2429,7 +2457,7 @@ export async function execRunQuiet(
 			shellUsed: usePwsh ? "pwsh" : "bash",
 			wallMs: res.wallMs,
 			totalLines: allLines.length,
-			summary: summarySource.slice(-Math.min(10, cap)),
+			summary: summarySource.slice(-Math.min(10, cap)).map((l) => l.slice(0, 260)),
 			...(res.fullOutputPath ? { fullOutputPath: res.fullOutputPath } : {}),
 		};
 	}
@@ -2464,10 +2492,10 @@ export async function execRunQuiet(
 	};
 }
 
-export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {}) {
+export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal, maxTimeoutMs = 170_000 } = {}) {
 	const currentCwd = () => (typeof getCwd === "function" ? getCwd() : getCwd) || process.cwd();
 	const clampTimeout = (requested, fallback = 60_000) => {
-		const base = Math.max(1000, Math.min(Number(requested) || fallback, 170_000));
+		const base = Math.max(1000, Math.min(Number(requested) || fallback, maxTimeoutMs));
 		if (typeof getRemainingMs !== "function") return base;
 		const rem = getRemainingMs();
 		if (!Number.isFinite(rem)) return base;
@@ -2712,8 +2740,10 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 				},
 				required: ["stdout", "stderr", "exitCode", "wallMs", "truncated"],
 			},
-			run: (args, ctx) =>
-				execPwsh(currentCwd(), { ...args, timeoutMs: clampTimeout(args?.timeoutMs) }, effSignal(ctx.signal)),
+			run: (args, ctx) => {
+				const fallback = HEAVY_SHELL_CMD_RX.test(String(args?.command || "")) ? maxTimeoutMs : 60_000;
+				return execPwsh(currentCwd(), { ...args, timeoutMs: clampTimeout(args?.timeoutMs, fallback) }, effSignal(ctx?.signal));
+			},
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),
 		},
 		{
@@ -2859,7 +2889,7 @@ export function buildLocalTools(getCwd, { getRemainingMs, getAbortSignal } = {})
 			run: (args, ctx) =>
 				execRunQuiet(
 					currentCwd(),
-					{ ...args, timeoutMs: clampTimeout(args?.timeoutMs, 165_000) },
+					{ ...args, timeoutMs: clampTimeout(args?.timeoutMs, Math.min(165_000, maxTimeoutMs)), maxTimeoutMs },
 					effSignal(ctx.signal),
 				),
 			mapPositional: (command, opts) => ({ command, ...(isPlainObject(opts) ? opts : {}) }),

@@ -21,6 +21,8 @@ export const MAX_DIR_SCAN_FILES = 500; // Bound per-dir untracked scan so huge c
 export const GIT_TIMEOUT_MS = 12_000;
 const MAX_CHECKPOINTS_PER_CONV = 60;
 const ABANDONED_OPEN_MS = 2 * 60 * 60 * 1000; // 2 hours
+export const SHADOW_GC_MAX_LOOSE_OBJECTS = 800;
+const GC_FAILURE_BACKOFF_MS = 15 * 60 * 1000; // 15 minutes
 
 // Build/cache/VCS directories ignored anywhere inside the snapshot root (supports nested repos/monorepos)
 const ALWAYS_EXCLUDED = [
@@ -208,7 +210,7 @@ function runGit(store, args, { check = true, deadline, envExtra = {}, input = un
 
 function cleanStaleGitLocks(store) {
 	// Safe because caller exclusively holds store.lockDir
-	for (const lockName of ["index.lock", "HEAD.lock", "packed-refs.lock"]) {
+	for (const lockName of ["index.lock", "HEAD.lock", "packed-refs.lock", "gc.pid"]) {
 		const p = path.join(store.gitDir, lockName);
 		if (fs.existsSync(p)) {
 			try {
@@ -630,6 +632,90 @@ function pruneEmptyDirsUpward(workdir, startDir) {
 			break;
 		}
 	}
+}
+
+/**
+ * Counts loose object files under repo.git/objects/XX without spawning git.
+ * Stops early once `limit` is reached (pass limit <= 0 for full count).
+ */
+export function countLooseObjects(gitDir, limit = 0) {
+	const objectsDir = path.join(gitDir, "objects");
+	let dirs;
+	try {
+		dirs = fs.readdirSync(objectsDir, { withFileTypes: true });
+	} catch {
+		return 0;
+	}
+	let total = 0;
+	for (const d of dirs) {
+		if (!d.isDirectory() || !/^[0-9a-f]{2}$/i.test(d.name)) continue;
+		try {
+			const files = fs.readdirSync(path.join(objectsDir, d.name));
+			total += files.length;
+			if (limit > 0 && total >= limit) return total;
+		} catch {
+			// Skip unreadable shard
+		}
+	}
+	return total;
+}
+
+/**
+ * Runs periodic bounded `git repack -adq` + `git prune --expire=1.hour.ago` on a shadow repo
+ * when loose objects reach `maxLooseObjects` (or when `force` is true).
+ * Keeps `gc.auto=0` on hot commits and applies a failure backoff stamp so a timed-out GC
+ * does not stall every subsequent Stop hook.
+ */
+export function maybeRunShadowGc(
+	workdir,
+	{ dataDir, maxLooseObjects = SHADOW_GC_MAX_LOOSE_OBJECTS, timeoutMs = 5_000, force = false } = {},
+) {
+	const store = workspaceStorePaths(workdir, { dataDir });
+	if (!fs.existsSync(path.join(store.gitDir, "HEAD"))) {
+		return { ran: false, looseObjects: 0, reason: "no_repo" };
+	}
+	const backoffFile = path.join(store.root, "gc-backoff.json");
+	if (!force) {
+		const backoff = readJsonSafe(backoffFile, null);
+		if (backoff && Number(backoff.retryAfter) > Date.now()) {
+			return { ran: false, looseObjects: 0, reason: "backoff" };
+		}
+	}
+	const threshold = Math.max(1, Number(maxLooseObjects) || SHADOW_GC_MAX_LOOSE_OBJECTS);
+	const looseBefore = countLooseObjects(store.gitDir, force ? 0 : threshold);
+	if (!force && looseBefore < threshold) {
+		return { ran: false, looseObjects: looseBefore, reason: "below_threshold" };
+	}
+	const deadline = Date.now() + timeoutMs;
+	return withLockSync(store.lockDir, () => {
+		cleanStaleGitLocks(store);
+		const currentLoose = countLooseObjects(store.gitDir, force ? 0 : threshold);
+		if (!force && currentLoose < threshold) {
+			return { ran: false, looseObjects: currentLoose, reason: "below_threshold" };
+		}
+		try {
+			runGit(store, ["repack", "-adq"], { deadline });
+			runGit(store, ["prune", "--expire=1.hour.ago"], { deadline });
+			try {
+				if (fs.existsSync(backoffFile)) fs.unlinkSync(backoffFile);
+			} catch {
+				// Best effort cleanup
+			}
+			const looseAfter = countLooseObjects(store.gitDir, 0);
+			return { ran: true, looseObjectsBefore: currentLoose, looseObjectsAfter: looseAfter };
+		} catch (err) {
+			try {
+				writeJsonAtomic(backoffFile, {
+					failedAt: Date.now(),
+					retryAfter: Date.now() + GC_FAILURE_BACKOFF_MS,
+					error: String(err?.message || err).slice(0, 200),
+				});
+			} catch {
+				// Best effort backoff stamp
+			}
+			throw err;
+		}
+	}, { timeoutMs: Math.min(timeoutMs, remainingMs(deadline)) });
 }
 
 /**

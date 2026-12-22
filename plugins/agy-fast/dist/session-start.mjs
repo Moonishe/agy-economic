@@ -1496,9 +1496,28 @@ async function getProjectManifestSummary(workspaceDir, topRes, isHomeRoot, deadl
   const rootHints = rootRes.ok ? [...rootRes.value].sort() : [];
   const subHints = [];
   if (!isHomeRoot && performance.now() < deadlineMs && topRes.ok) {
-    const subdirs = topRes.value.filter(
+    const candidates = topRes.value.filter(
       (e) => e.isDirectory() && !shouldSkipSnapshotEntry(e.name, true, false, isHomeRoot) && !MANIFEST_SKIP_SUBDIRS_LOWER.has(e.name.toLowerCase())
-    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 8);
+    ).sort((a, b) => a.name.localeCompare(b.name)).slice(0, 256);
+    const gitRes = await raceWithDeadline(
+      Promise.all(
+        candidates.map(async (e) => {
+          try {
+            await fs.access(path3.join(workspaceDir, e.name, ".git"));
+            return true;
+          } catch {
+            return false;
+          }
+        })
+      ),
+      deadlineMs
+    );
+    const gitFlags = gitRes.ok ? gitRes.value : candidates.map(() => false);
+    const subdirs = candidates
+      .map((e, i) => ({ entry: e, isGit: gitFlags[i] }))
+      .sort((a, b) => (a.isGit === b.isGit ? a.entry.name.localeCompare(b.entry.name) : a.isGit ? -1 : 1))
+      .slice(0, 32)
+      .map((x) => x.entry);
     let nextIdx = 0;
     const workerCount = Math.min(4, subdirs.length);
     await Promise.all(

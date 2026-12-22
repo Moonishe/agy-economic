@@ -15,7 +15,7 @@ $RepoPlugins = Join-Path $PSScriptRoot 'plugins'
 
 New-Item -ItemType Directory -Force -Path $PluginsDst | Out-Null
 
-$list = @('agy-turbo', 'agy-fast')
+$list = @('agy-turbo', 'agy-fast', 'agydietion')
 if (-not $SkipPulseRu) { $list += 'agy-pulse-ru' }
 
 foreach ($name in $list) {
@@ -28,7 +28,7 @@ foreach ($name in $list) {
     } else {
         New-Item -ItemType Directory -Force -Path $dst | Out-Null
     }
-    Copy-Item -Path (Join-Path $src '*') -Destination $dst -Recurse -Force
+    Get-ChildItem -Path $src -Force | Where-Object { $_.Name -ne 'node_modules' } | Copy-Item -Destination $dst -Recurse -Force
 }
 
 Write-Host "[*] Installing agy-turbo npm dependencies..." -ForegroundColor Cyan

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { dispatchHook } from "../hooks/dispatch.mjs";
+import { dispatchHook, isReadOnlyReplExecute } from "../hooks/dispatch.mjs";
 import { setScratchpadEntry } from "../src/scratchpad.mjs";
 import { listCheckpoints } from "../src/snapshots.mjs";
 
@@ -311,6 +311,80 @@ test("hooks: cross-repo toolCall.args.cwd creates and closes snapshot in B, and 
 		else process.env.AGYDIETION_VERIFY = prevVerify;
 		fs.rmSync(wsA, { recursive: true, force: true });
 		fs.rmSync(wsB, { recursive: true, force: true });
+		fs.rmSync(dataDir, { recursive: true, force: true });
+	}
+});
+
+test("hooks: PreToolUse skips snapshot for read-only repl_execute and still snapshots mutating/uncertain code", () => {
+	assert.equal(isReadOnlyReplExecute('const files = await glob("src/**/*.ts"); return files.slice(0, 10);'), true);
+	assert.equal(isReadOnlyReplExecute('const [a, b] = await Promise.all([read("a.txt"), grep("foo", "src")]); return { a, b };'), true);
+	assert.equal(isReadOnlyReplExecute('return await astOutline("src/index.mjs");'), true);
+	assert.equal(isReadOnlyReplExecute('const h = (x) => x.trim(); return h(await read("a.txt"));'), true);
+
+	// Mutating / shell / unknown / empty -> MUST return false (fail-safe: take snapshot)
+	assert.equal(isReadOnlyReplExecute(""), false);
+	assert.equal(isReadOnlyReplExecute("return 1 + 1;"), false);
+	assert.equal(isReadOnlyReplExecute('await write("a.txt", "hi");'), false);
+	assert.equal(isReadOnlyReplExecute('await edit("a.txt", "a", "b");'), false);
+	assert.equal(isReadOnlyReplExecute('await astRewrite("a.txt", "x", "y");'), false);
+	assert.equal(isReadOnlyReplExecute('await bash("ls");'), false);
+	assert.equal(isReadOnlyReplExecute('await pwsh("Get-ChildItem");'), false);
+	assert.equal(isReadOnlyReplExecute('await $`ls`;'), false);
+	assert.equal(isReadOnlyReplExecute('await runQuiet("npm test");'), false);
+	assert.equal(isReadOnlyReplExecute('await python("open(\'a\', \'w\').write(\'x\')");'), false);
+	assert.equal(isReadOnlyReplExecute('await bgStart("npm run dev");'), false);
+	assert.equal(isReadOnlyReplExecute('await bgKill("j1");'), false);
+	assert.equal(isReadOnlyReplExecute('await mcp.call("srv", "tool", {});'), false);
+	assert.equal(isReadOnlyReplExecute('await tools.foo();'), false);
+	assert.equal(isReadOnlyReplExecute('await tools["ed"+"it"]("a.js", "x", "y");'), false);
+	assert.equal(isReadOnlyReplExecute('await mcp["ca"+"ll"]("srv", "tool", {});'), false);
+	assert.equal(isReadOnlyReplExecute('await glob("src/*.mjs"); await write(f, t); await glob("docs/**/*.md");'), false);
+	assert.equal(isReadOnlyReplExecute('await grep("// TODO", { path: "src" }); await edit("a.js", "x", "y");'), false);
+	assert.equal(isReadOnlyReplExecute('await read("src//a.js"); await write("b.js", t);'), false);
+	assert.equal(isReadOnlyReplExecute('return await read(`${"a"}.txt`);'), false);
+	assert.equal(isReadOnlyReplExecute('return read("a.txt")', "python"), false);
+	assert.equal(isReadOnlyReplExecute('open("a.txt", "w").write("x")', "python"), false);
+	assert.equal(isReadOnlyReplExecute('return await read("a.txt");', "js"), true);
+	assert.equal(isReadOnlyReplExecute('fs.writeFileSync("x", "y");'), false);
+	assert.equal(isReadOnlyReplExecute('await unknownHelper("x");'), false);
+
+	const ws = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-ro-ws-"));
+	const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "agydietion-ro-data-"));
+	try {
+		fs.writeFileSync(path.join(ws, "a.txt"), "hello\n", "utf8");
+		const ro = dispatchHook(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-ro",
+				workspacePaths: [ws],
+				stepIdx: 1,
+				toolCall: {
+					name: "mcp_agy-turbo_repl_execute",
+					args: { code: 'return await read("a.txt");' },
+				},
+			},
+			{ dataDir },
+		);
+		assert.equal(ro.decision, "allow");
+		assert.equal(listCheckpoints(ws, "conv-ro", { dataDir }).entries.length, 0);
+
+		const rw = dispatchHook(
+			{
+				hookEventName: "PreToolUse",
+				conversationId: "conv-ro",
+				workspacePaths: [ws],
+				stepIdx: 2,
+				toolCall: {
+					name: "mcp_agy-turbo_repl_execute",
+					args: { code: 'await write("a.txt", "changed\\n");' },
+				},
+			},
+			{ dataDir },
+		);
+		assert.equal(rw.decision, "allow");
+		assert.equal(listCheckpoints(ws, "conv-ro", { dataDir }).entries.length, 1);
+	} finally {
+		fs.rmSync(ws, { recursive: true, force: true });
 		fs.rmSync(dataDir, { recursive: true, force: true });
 	}
 });

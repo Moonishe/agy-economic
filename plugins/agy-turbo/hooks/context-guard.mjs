@@ -8,6 +8,7 @@ const TAIL_BYTES = 131072;
 const MAX_STATE_ENTRIES = 60;
 const PLAN_MODE_RX = /\b(?:enter_plan_mode|exit_plan_mode)\b/i;
 const MANAGE_TASK_RX = /\bmanage_task\b/i;
+const IGNORED_SYSTEM_MSG_RX = /(?:^|\n|content=)\s*\[(?:board|swarm|quota|context-guard|agy-turbo|agy-fast|agydietion)\b/i;
 const READ_FILE_RX = /^read_file$/i;
 const BATCH_SEARCH_RX = /(?:^|_)fast_batch_search$|^batch_search$/i;
 const QUICK_OUTLINE_RX = /(?:^|_)quick_outline$/i;
@@ -103,6 +104,31 @@ function extractToolCallNames(obj) {
 	return names;
 }
 
+function extractSystemMessageText(obj) {
+	const parts = [];
+	const pushText = (val) => {
+		if (typeof val === "string" && val) {
+			parts.push(val);
+		} else if (Array.isArray(val)) {
+			for (const item of val) {
+				if (typeof item === "string" && item) parts.push(item);
+				else if (item && typeof item.text === "string" && item.text) parts.push(item.text);
+			}
+		}
+	};
+	pushText(obj.content);
+	pushText(obj.text);
+	pushText(obj.message);
+	pushText(obj.systemMessage);
+	return parts.join("\n").replace(/^\s*<SYSTEM_MESSAGE>\s*/i, "");
+}
+
+function isIgnoredSystemMessage(obj) {
+	const text = extractSystemMessageText(obj);
+	if (!text) return false;
+	return IGNORED_SYSTEM_MSG_RX.test(text);
+}
+
 function inspectToolCallNames(obj, flags) {
 	if (!obj || typeof obj !== "object") return;
 	const checkName = (raw) => {
@@ -117,12 +143,15 @@ function inspectToolCallNames(obj, flags) {
 	if (typeUpper === "TOOL_RESULT") {
 		checkName(obj.name || obj.tool_name || obj.toolName);
 	}
-	if (
+	if (typeUpper === "BACKGROUND_NOTIFICATION") {
+		flags.sawSystemMessage = true;
+	} else if (
 		typeUpper === "SYSTEM_MESSAGE" ||
-		typeUpper === "BACKGROUND_NOTIFICATION" ||
 		(typeof obj.role === "string" && obj.role.toLowerCase() === "system")
 	) {
-		flags.sawSystemMessage = true;
+		if (!isIgnoredSystemMessage(obj)) {
+			flags.sawSystemMessage = true;
+		}
 	}
 }
 
@@ -211,8 +240,8 @@ function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapM
 			en: `model switch (${switchFromModel} -> ${switchToModel})`,
 		};
 	}
-	if (gapMs >= 300_000) {
-		const mins = Math.max(5, Math.round(gapMs / 60_000));
+	if (gapMs >= 120_000) {
+		const mins = Math.max(2, Math.round(gapMs / 60_000));
 		return {
 			ru: `возможная пауза ~${mins} мин / истечение TTL кэша`,
 			en: `possible idle gap ~${mins}m / cache TTL eviction`,
@@ -231,8 +260,8 @@ function diagnoseDropCause({ modelSwitched, switchFromModel, switchToModel, gapM
 		};
 	}
 	return {
-		ru: "изменение префикса, Plan Mode или пауза >5 мин",
-		en: "prefix change, Plan Mode toggle, or >5m idle TTL",
+		ru: "изменение префикса, Plan Mode или пауза >2 мин",
+		en: "prefix change, Plan Mode toggle, or >2m idle TTL",
 	};
 }
 
@@ -576,6 +605,8 @@ async function main() {
 		modelNote = "[context-guard] Model switched at >=80K (KV-cache reset). Keep 1 model/chat; avoid exit_plan_mode.";
 	} else if (fireCollapse) {
 		modelNote = "[context-guard] KV-cache dropped. Avoid exit_plan_mode or model switches at >=80K; suggest /compact if context is high.";
+	} else if (fireLevel && targetLevel === 2) {
+		modelNote = `[context-guard] Context >=${formatK(warn2)}: save a compact working anchor in agydietion scratchpad before compaction and suggest /compact.`;
 	} else if (shouldEmitSoftReminder) {
 		modelNote = "[context-guard] Context >=80K: keep 1 model/chat, avoid Plan Mode toggles (breaks KV-cache), and delegate bulk/non-trivial images to a subagent at >=150K.";
 	}

@@ -10,7 +10,7 @@ import {
 	writeJsonAtomic,
 } from "../src/common.mjs";
 import { formatScratchpadAnchor, getScratchpad } from "../src/scratchpad.mjs";
-import { closeTurnCheckpoint, ensureTurnCheckpoint } from "../src/snapshots.mjs";
+import { closeTurnCheckpoint, ensureTurnCheckpoint, maybeRunShadowGc } from "../src/snapshots.mjs";
 
 const EMPTY_JSON = "{}\n";
 const ALLOW_JSON = '{"decision":"allow"}\n';
@@ -18,6 +18,230 @@ const TAIL_BYTES = 131072; // 128 KiB (matches agy-turbo context-guard)
 const MAX_STATE_ENTRIES = 60;
 const HOOK_OP_TIMEOUT_MS = 12_000; // Fits strictly inside hooks.json 15s timeout
 const CODE_EXT_RX = /\.(?:[cm]?[jt]sx?|py|rs|go|java|kt|cs|cpp|c|h|hpp|rb|php|svelte|vue|sh|ps1)$/i;
+const READ_ONLY_REPL_HELPERS = new Set([
+	"read",
+	"readJson",
+	"ls",
+	"glob",
+	"grep",
+	"astOutline",
+	"astSearch",
+	"astExtract",
+	"distill",
+	"digest",
+	"compact",
+	"bgStatus",
+	"bgWait",
+	"searchTools",
+	"describeTool",
+	"load",
+]);
+const SAFE_REPL_CALL_NAMES = new Set([
+	...READ_ONLY_REPL_HELPERS,
+	"String",
+	"Number",
+	"Boolean",
+	"Array",
+	"Object",
+	"Set",
+	"Map",
+	"RegExp",
+	"Error",
+	"Date",
+	"Math",
+	"JSON",
+	"Promise",
+	"parseInt",
+	"parseFloat",
+	"isNaN",
+	"isFinite",
+	"encodeURIComponent",
+	"decodeURIComponent",
+	"if",
+	"for",
+	"while",
+	"switch",
+	"catch",
+	"return",
+	"typeof",
+	"await",
+	"function",
+]);
+const FORBIDDEN_REPL_RX =
+	/\b(?:write|edit|astRewrite|bash|pwsh|python|py|runQuiet|bgStart|bgKill|child_process|subprocess|shutil|eval|Function|import|require|process|globalThis|Deno|Bun|fetch|XMLHttpRequest|tools|mcp|fs)\b|(?<![\w$])\$(?![\w$])|\bos\s*\.\s*(?:remove|unlink|rename|rmdir|mkdir|makedirs|replace|system|popen|write)\b|\bPath\s*\([^)]*\)\s*\.write|\bopen\s*\(|\]\s*\(/;
+
+/**
+ * Single-pass JS lexer that strips strings (rejecting template `${...}` interpolations),
+ * comments, and regex literals together so `/*` or `//` inside strings/globs never
+ * swallows subsequent code. Returns `null` on unterminated tokens or dynamic templates.
+ */
+function lexJsSkeleton(code) {
+	let out = "";
+	const len = code.length;
+	let i = 0;
+	let lastNonWs = "";
+	let lastIdent = "";
+	const REGEX_PREV_KEYWORDS = new Set(["return", "case", "throw", "typeof", "void", "delete", "in", "instanceof", "of", "yield", "await"]);
+
+	while (i < len) {
+		const ch = code[i];
+		const next = code[i + 1];
+
+		// Line comment
+		if (ch === "/" && next === "/") {
+			i += 2;
+			while (i < len && code[i] !== "\n" && code[i] !== "\r") i += 1;
+			out += " ";
+			continue;
+		}
+		// Block comment
+		if (ch === "/" && next === "*") {
+			i += 2;
+			const end = code.indexOf("*/", i);
+			if (end === -1) return null;
+			i = end + 2;
+			out += " ";
+			continue;
+		}
+		// Single or double quoted string
+		if (ch === '"' || ch === "'") {
+			const quote = ch;
+			i += 1;
+			while (i < len) {
+				const c = code[i];
+				if (c === "\\") {
+					i += 2;
+					continue;
+				}
+				if (c === quote) {
+					i += 1;
+					break;
+				}
+				if (c === "\n" || c === "\r") return null;
+				i += 1;
+			}
+			out += '""';
+			lastNonWs = '"';
+			lastIdent = "";
+			continue;
+		}
+		// Template literal (fail-safe: reject any `${...}` interpolation)
+		if (ch === "`") {
+			i += 1;
+			let closed = false;
+			while (i < len) {
+				const c = code[i];
+				if (c === "\\") {
+					i += 2;
+					continue;
+				}
+				if (c === "$" && code[i + 1] === "{") return null;
+				if (c === "`") {
+					i += 1;
+					closed = true;
+					break;
+				}
+				i += 1;
+			}
+			if (!closed) return null;
+			out += '""';
+			lastNonWs = '"';
+			lastIdent = "";
+			continue;
+		}
+		// Regex literal heuristic
+		if (
+			ch === "/" &&
+			(lastNonWs === "" ||
+				"=(,[!&|?:;~^+-*%{}\n".includes(lastNonWs) ||
+				REGEX_PREV_KEYWORDS.has(lastIdent))
+		) {
+			i += 1;
+			let inClass = false;
+			let closed = false;
+			while (i < len) {
+				const c = code[i];
+				if (c === "\\") {
+					i += 2;
+					continue;
+				}
+				if (c === "\n" || c === "\r") return null;
+				if (c === "[") inClass = true;
+				else if (c === "]") inClass = false;
+				else if (c === "/" && !inClass) {
+					i += 1;
+					while (i < len && /[a-z]/i.test(code[i])) i += 1;
+					closed = true;
+					break;
+				}
+				i += 1;
+			}
+			if (!closed) return null;
+			out += "/re/";
+			lastNonWs = "/";
+			lastIdent = "";
+			continue;
+		}
+
+		if (/[a-zA-Z_$]/.test(ch)) {
+			let j = i + 1;
+			while (j < len && /[\w$]/.test(code[j])) j += 1;
+			const ident = code.slice(i, j);
+			out += ident;
+			lastNonWs = ident[ident.length - 1];
+			lastIdent = ident;
+			i = j;
+			continue;
+		}
+
+		out += ch;
+		if (!/\s/.test(ch)) {
+			lastNonWs = ch;
+			lastIdent = "";
+		}
+		i += 1;
+	}
+	return out;
+}
+
+/**
+ * Conservative read-only detector for `mcp_agy-turbo_repl_execute`.
+ * Returns true ONLY when code is JS and clearly uses read-only helpers with no mutation/shell/exec paths.
+ * Fail-safe: returns false whenever uncertain so a shadow-git checkpoint is still created.
+ */
+export function isReadOnlyReplExecute(code, lang = undefined) {
+	if (lang !== undefined && lang !== null && String(lang).trim() !== "") {
+		if (String(lang).trim().toLowerCase() !== "js") return false;
+	}
+	if (typeof code !== "string") return false;
+	const trimmed = code.trim();
+	if (!trimmed) return false;
+	// Check raw code FIRST so comments/globs can never mask forbidden tokens
+	if (FORBIDDEN_REPL_RX.test(trimmed)) return false;
+
+	const skeleton = lexJsSkeleton(trimmed);
+	if (skeleton === null) return false;
+	// Collect locally declared function / arrow function names
+	const localFns = new Set();
+	for (const m of skeleton.matchAll(/\bfunction\s+([a-zA-Z_$][\w$]*)\s*\(/g)) {
+		localFns.add(m[1]);
+	}
+	for (const m of skeleton.matchAll(/\b(?:const|let|var)\s+([a-zA-Z_$][\w$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[a-zA-Z_$][\w$]*)\s*=>/g)) {
+		localFns.add(m[1]);
+	}
+
+	let sawReadOnlyHelper = false;
+	for (const m of skeleton.matchAll(/(?<!\.)\b([a-zA-Z_$][\w$]*)\s*\(/g)) {
+		const fn = m[1];
+		if (READ_ONLY_REPL_HELPERS.has(fn)) {
+			sawReadOnlyHelper = true;
+			continue;
+		}
+		if (SAFE_REPL_CALL_NAMES.has(fn) || localFns.has(fn)) continue;
+		return false;
+	}
+	return sawReadOnlyHelper;
+}
 const VERIFY_TOOL_NAMES = new Set([
 	"run_command",
 	"mcp_agy-turbo_repl_run_quiet",
@@ -236,6 +460,9 @@ function handlePreToolUse(payload, { dataDir } = {}) {
 	const convId = payload?.conversationId || "default";
 	const toolName = payload?.toolCall?.name || "mutation";
 	if (!workspace) return { decision: "allow" };
+	if (toolName === "mcp_agy-turbo_repl_execute" && isReadOnlyReplExecute(payload?.toolCall?.args?.code, payload?.toolCall?.args?.lang)) {
+		return { decision: "allow" };
+	}
 
 	try {
 		ensureTurnCheckpoint(workspace, convId, {
@@ -383,6 +610,15 @@ function handleStop(payload, { dataDir } = {}) {
 			}
 		}
 		removeTrackedRoots(convId, closedRoots, dataDir);
+		for (const root of closedRoots) {
+			const remainingMs = deadline - Date.now();
+			if (remainingMs < 2500) break;
+			try {
+				maybeRunShadowGc(root, { dataDir, timeoutMs: Math.min(5000, remainingMs) });
+			} catch (err) {
+				process.stderr.write(`[agydietion] stop shadow gc skipped (${root}): ${err?.message || String(err)}\n`);
+			}
+		}
 	}
 
 	// Optional bounded self-verification nudge (only if THIS turn actually closed a snapshot with code changes)

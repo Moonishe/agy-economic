@@ -35,7 +35,7 @@
     - `astExtract(path, names, opts)` (`--view expanded`, захват атрибутов `#[...]` и `///` вверх от объявления, поддержка `Type::method`, и обход для **`.svelte`** через `<script>` → `--lang ts --stdin`).
   - **`search_tools`** — zero-spawn BM25 поиск по локальным хелперам и ленивым MCP-тулам.
 - **Хуки (`hooks.json`):**
-  - `hooks/read-guard.mjs` (`PreToolUse` на `read_file`) — тихо ограничивает слепое чтение больших файлов `>310` строк до `1..250` и широкие явные диапазоны `>=450` строк до `+300` (fail-open).
+  - `hooks/read-guard.mjs` (`PreToolUse` на `read_file`) — тихо ограничивает слепое чтение больших файлов `>310` строк до `1..250` и широкие явные диапазоны `>400` строк до `400` (fail-open).
   - `hooks/apply-edits-guard.mjs` (`PreToolUse` на `mcp_agy-fast_fast_apply_edits`) — автоматически подставляет `bestEffort: true` для батчей `>=2` файлов (убирает полные откаты `Atomic edit aborted`).
   - `hooks/context-guard.mjs` (`SessionStart` + `PreInvocation`) — модельно-зависимые пороги (`80K` / `256K` / `512K` / `1M`, `65%` / `85%`), сброс уровней после `/compact`, детектор сброса KV-кэша и смены модели.
 - **Сайдкар-монитор (`sidecars/turbo_monitor`):**
@@ -54,6 +54,16 @@
 - **[Antigravity Pulse](https://github.com/akelabs/antigravity-pulse)** — нативная капсула телеметрии прямо в нижней строке композера рядом с `Turbo` (`⚡ tok/s`, заполнение контекста от реального потолка модели, процент попадания в KV-кэш, 5-часовая квота и предупреждение при `≥85%`).
 - **`plugins/agy-pulse-ru`** — отдельный плагин-русификатор (`RU ⇄ EN`, по умолчанию `RU`), который автоматически переводит локально установленный `Antigravity Pulse` и поддерживает распакованный `resources/app/dist/preload.js` (например, поверх `Rudex`).
 - *Примечание по лицензии:* сам код `Antigravity Pulse` распространяется авторами под `All rights reserved` без права рехостинга, поэтому он **не хранится в этом репозитории**, а скачивается напрямую из официального релиза `akelabs/antigravity-pulse` при запуске `install.ps1 -WithPulse`.
+
+### 4. [`opencode/`](./opencode) — поддержка OpenCode v2
+- **`opencode/plugins/subagent-guard.js`** — плагин для OpenCode v2 (`context.aisdk.sdk` и `context.aisdk.language`), который снимает `strict: true` / жёсткий `pattern` со схемы `subagent` и вырезает фиктивные `sessionID` (`ses`, `ses_new`, `ses_000...`) и пустой `model: ""`, предотвращая зацикливание вызовов субагентов на прокси-моделях. Покрыт модульными тестами (`node --test opencode/test/subagent-guard.test.mjs`).
+- **`agy-turbo --host=opencode`** — чистый режим без зависимостей от Antigravity: экспонирует только 2 неконфликтующих тула (`turbo_eval` и `turbo_run`), пропускает `mcp-bridge` и делает `toolSummary` необязательным.
+- **`opencode/AGENTS.md`** — короткая памятка для агентов OpenCode (использовать `turbo_run` / `turbo_eval` и `Promise.all` вместо циклов PowerShell `Get-Content`).
+
+```powershell
+# Установка в OpenCode (Windows)
+powershell -ExecutionPolicy Bypass -File .\install-opencode.ps1 -CopyTurbo
+```
 
 ---
 

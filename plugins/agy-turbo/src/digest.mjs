@@ -492,13 +492,10 @@ export function detectKind(text, hint = "") {
 	if (/^(?:diff --git |--- a\/|\+\+\+ b\/|@@ -\d+)/m.test(text.slice(0, 2000))) {
 		return "diff";
 	}
-	const headingCount = (text.match(/^#{1,6}\s+\S/gm) || []).length;
-	if (headingCount >= 2) {
-		return "markdown";
-	}
 	const lines = text.split("\n");
+	let logLike = 0;
 	if (lines.length >= 8) {
-		const logLike = lines
+		logLike = lines
 			.slice(0, 40)
 			.filter(
 				(l) =>
@@ -509,6 +506,39 @@ export function detectKind(text, hint = "") {
 					classifyLogLine(l).isChatterOrPass,
 			).length;
 		if (logLike >= 3) return "log";
+	}
+	// Strong Markdown detection: ignore `#` inside fenced code blocks and reject code/log-like files.
+	let inFence = false;
+	let headingCount = 0;
+	let hasSubHeading = false;
+	let hasCodeFence = false;
+	let hasMdStructure = false;
+	let codeLikeLines = 0;
+	for (const line of lines.slice(0, 400)) {
+		if (/^\s*```/.test(line)) {
+			inFence = !inFence;
+			hasCodeFence = true;
+			continue;
+		}
+		if (inFence) continue;
+		const hm = /^(#{1,6})\s+\S/.exec(line);
+		if (hm) {
+			headingCount++;
+			if (hm[1].length >= 2) hasSubHeading = true;
+			continue;
+		}
+		if (/^\s*(?:[-*+]|\d+\.)\s+\S/.test(line) || /^\s*>\s+\S/.test(line) || /\[[^\]]+\]\([^)\s]+\)/.test(line) || /\*\*[^*]+\*\*/.test(line) || /^\s*\|.+\|\s*$/.test(line)) {
+			hasMdStructure = true;
+		}
+		if (
+			!/^(?: {4}|\t)/.test(line) &&
+			/^\s*(?:def\s+\w+\s*\(|class\s+\w+[:({]|from\s+\S+\s+import\s+|import\s+[\w{]|export\s+(?:default\s+)?(?:function|const|class|let)|const\s+\w+\s*=|let\s+\w+\s*=|function\s+\w+\s*\(|pub\s+fn\s+|return\s+|#!\/)/.test(line)
+		) {
+			codeLikeLines++;
+		}
+	}
+	if (headingCount >= 2 && codeLikeLines < 3 && (hasSubHeading || hasCodeFence || hasMdStructure)) {
+		return "markdown";
 	}
 	return "text";
 }
@@ -762,34 +792,58 @@ function inferTypeLabel(val) {
 	return t;
 }
 
-function shrinkJsonValue(val, depth = 0, maxStr = 100) {
+function shrinkJsonValue(val, depth = 0, maxStr = 100, opts = {}) {
+	const maxDepth = opts.maxDepth ?? 2;
+	const maxKeys = depth === 0 ? (opts.maxKeys ?? 16) : (opts.maxNestedKeys ?? Math.max(8, Math.floor((opts.maxKeys ?? 16) * 0.75)));
+	const maxItems = opts.maxItems ?? 3;
 	if (val === null || typeof val !== "object") {
 		if (typeof val === "string" && val.length > maxStr) {
 			return `${val.slice(0, maxStr)}…(${val.length}ch)`;
 		}
 		return val;
 	}
-	if (depth >= 2) return `<${inferTypeLabel(val)}>`;
+	if (depth >= maxDepth) return `<${inferTypeLabel(val)}>`;
 	if (Array.isArray(val)) {
 		if (val.length === 0) return [];
-		if (val.length <= 3) return val.map((x) => shrinkJsonValue(x, depth + 1, maxStr));
-		return [
-			shrinkJsonValue(val[0], depth + 1, maxStr),
-			shrinkJsonValue(val[1], depth + 1, maxStr),
-			`…(+${val.length - 3} more)…`,
-			shrinkJsonValue(val[val.length - 1], depth + 1, maxStr),
-		];
+		if (val.length <= maxItems) return val.map((x) => shrinkJsonValue(x, depth + 1, maxStr, opts));
+		const headCount = Math.max(2, maxItems - 1);
+		const sliced = val.slice(0, headCount).map((x) => shrinkJsonValue(x, depth + 1, maxStr, opts));
+		sliced.push(`…(+${val.length - headCount - 1} more)…`);
+		sliced.push(shrinkJsonValue(val[val.length - 1], depth + 1, maxStr, opts));
+		return sliced;
 	}
 	const keys = Object.keys(val);
 	const out = {};
-	const limit = depth === 0 ? 16 : 8;
-	for (const k of keys.slice(0, limit)) {
-		out[k] = shrinkJsonValue(val[k], depth + 1, maxStr);
+	for (const k of keys.slice(0, maxKeys)) {
+		out[k] = shrinkJsonValue(val[k], depth + 1, maxStr, opts);
 	}
-	if (keys.length > limit) {
-		out[`…+${keys.length - limit} keys`] = keys.slice(limit, limit + 8).join(", ");
+	if (keys.length > maxKeys) {
+		out[`…+${keys.length - maxKeys} keys`] = keys.slice(maxKeys, maxKeys + 8).join(", ");
 	}
 	return out;
+}
+
+function budgetJsonPreview(parsed, maxChars) {
+	const isArr = Array.isArray(parsed);
+	const header = isArr
+		? `JSON Array (${parsed.length} items, budgeted to ${maxChars} chars):\n`
+		: `JSON Object (${Object.keys(parsed).length} keys, budgeted to ${maxChars} chars):\n`;
+	const avail = maxChars - header.length;
+	if (avail < 40) return null;
+	const tiers = [
+		{ maxDepth: 6, maxKeys: 60, maxNestedKeys: 40, maxItems: 30, maxStr: 1200 },
+		{ maxDepth: 5, maxKeys: 45, maxNestedKeys: 30, maxItems: 20, maxStr: 600 },
+		{ maxDepth: 4, maxKeys: 32, maxNestedKeys: 20, maxItems: 12, maxStr: 320 },
+		{ maxDepth: 3, maxKeys: 24, maxNestedKeys: 16, maxItems: 8, maxStr: 180 },
+	];
+	for (const tier of tiers) {
+		const shrunk = shrinkJsonValue(parsed, 0, tier.maxStr, tier);
+		const pretty = JSON.stringify(shrunk, null, 2);
+		if (pretty.length <= avail) return `${header}${pretty}`;
+		const compact = JSON.stringify(shrunk);
+		if (compact.length <= avail) return `${header}${compact}`;
+	}
+	return null;
 }
 
 /**
@@ -811,6 +865,16 @@ export function digestJson(raw, { maxChars = 4500, query, find, lines } = {}) {
 
 	const compactStr = JSON.stringify(parsed);
 	if (compactStr.length <= maxChars) return compactStr;
+
+	// For moderate payloads (<= 60 KB), use the available maxChars budget proportionally to keep real content.
+	if (parsed && typeof parsed === "object" && compactStr.length <= 60_000) {
+		const budgeted = budgetJsonPreview(parsed, maxChars);
+		if (budgeted) return budgeted;
+		const suffix = `\n... [truncated JSON; ${compactStr.length} chars total]`;
+		const pretty = JSON.stringify(parsed, null, 2);
+		if (suffix.length >= maxChars) return safeSlice(pretty, maxChars);
+		return `${safeSlice(pretty, maxChars - suffix.length)}${suffix}`;
+	}
 
 	const out = [];
 	if (Array.isArray(parsed)) {
@@ -1032,7 +1096,7 @@ function splitQueryTerms(query) {
  * - keyword-scored top passages (`query`)
  * - or a line-numbered structural map (`L1..LN`) under `maxChars`.
  */
-export function digestDocument(text, { maxChars = 4500, query, section, find, lines: lineSpec } = {}) {
+export function digestDocument(text, { maxChars = 4500, query, section, find, lines: lineSpec, includeDrillHint = true } = {}) {
 	const cleaned = stripAnsiAndProgress(text);
 	const allLines = cleaned.split("\n");
 	const totalLines = allLines.length;
@@ -1297,7 +1361,9 @@ export function digestDocument(text, { maxChars = 4500, query, section, find, li
 		}
 	}
 
-	out.push(`Drill down: pass { section: "...", query: "...", find: "...", or lines: "A-B" }`);
+	if (includeDrillHint) {
+		out.push(`Drill down: pass { section: "...", query: "...", find: "...", or lines: "A-B" }`);
+	}
 	return safeSlice(out.join("\n\n"), maxChars);
 }
 
@@ -1314,6 +1380,7 @@ export function smartDigest(input, opts = {}) {
 		section: opts.section,
 		find: opts.find,
 		lines: opts.lines,
+		includeDrillHint: opts.includeDrillHint ?? true,
 	};
 
 	let text;
@@ -1372,7 +1439,7 @@ export function formatSmartOverflow(fullText, maxChars, savedPath = "") {
 	if (isCompressible) {
 		const reserve = savedPath ? Math.min(220, savedPath.length + 120) : 90;
 		const digestBudget = Math.max(120, maxChars - reserve);
-		const res = smartDigest(fullText, { maxChars: digestBudget, kind });
+		const res = smartDigest(fullText, { maxChars: digestBudget, kind, includeDrillHint: false });
 		const omitted = Math.max(0, fullText.length - res.text.length);
 		const ratioNote = res.ratio > 1.1 ? `${res.kind}, ${res.ratio}x` : res.kind;
 		const note = savedPath

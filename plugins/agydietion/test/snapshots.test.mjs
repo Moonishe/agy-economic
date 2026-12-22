@@ -10,8 +10,10 @@ import {
 	SnapshotConflictError,
 	SnapshotError,
 	closeTurnCheckpoint,
+	countLooseObjects,
 	ensureTurnCheckpoint,
 	listCheckpoints,
+	maybeRunShadowGc,
 	undoCheckpoint,
 	workspaceStorePaths,
 } from "../src/snapshots.mjs";
@@ -287,5 +289,36 @@ test("common: withLockSync preserves live-PID lock even past staleMs", () => {
 		assert.equal(fs.existsSync(lockDir), true);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("snapshots: maybeRunShadowGc skips below threshold, repacks when exceeded, and preserves undo", () => {
+	const ws = makeTempDir("agydietion-gc-");
+	const dataDir = makeTempDir("agydietion-gc-data-");
+	try {
+		for (let i = 0; i < 6; i += 1) {
+			fs.writeFileSync(path.join(ws, `f-${i}.txt`), `content-${i}\n`, "utf8");
+			ensureTurnCheckpoint(ws, "conv-gc", { label: `turn-${i}`, dataDir });
+			fs.writeFileSync(path.join(ws, `f-${i}.txt`), `edited-${i}\n`, "utf8");
+			closeTurnCheckpoint(ws, "conv-gc", { dataDir });
+		}
+		const store = workspaceStorePaths(ws, { dataDir });
+		const looseBefore = countLooseObjects(store.gitDir, 0);
+		assert.ok(looseBefore >= 6, `expected >= 6 loose objects, got ${looseBefore}`);
+
+		const skipRes = maybeRunShadowGc(ws, { dataDir, maxLooseObjects: looseBefore + 100 });
+		assert.equal(skipRes.ran, false);
+		assert.equal(skipRes.reason, "below_threshold");
+
+		const gcRes = maybeRunShadowGc(ws, { dataDir, maxLooseObjects: 5 });
+		assert.equal(gcRes.ran, true);
+		assert.ok(gcRes.looseObjectsAfter < gcRes.looseObjectsBefore, `expected fewer loose objects after gc: ${JSON.stringify(gcRes)}`);
+
+		const u = undoCheckpoint(ws, "conv-gc", { dryRun: false, dataDir });
+		assert.equal(u.applied, true);
+		assert.equal(fs.readFileSync(path.join(ws, "f-5.txt"), "utf8"), "content-5\n");
+	} finally {
+		fs.rmSync(ws, { recursive: true, force: true });
+		fs.rmSync(dataDir, { recursive: true, force: true });
 	}
 });

@@ -13,19 +13,73 @@ import { CodeModeRunner, pruneTempOverflowDir } from "./sandbox.mjs";
 import { ToolSearchEngine } from "./search.mjs";
 import { buildLocalTools, execRunQuiet } from "./tools-local.mjs";
 
+function detectHostMode(argv = process.argv.slice(2), env = process.env) {
+	for (const arg of argv) {
+		if (arg === "--host=opencode") return "opencode";
+		if (arg.startsWith("--host=")) {
+			return arg.slice("--host=".length).trim().toLowerCase() || "antigravity";
+		}
+	}
+	const idx = argv.indexOf("--host");
+	if (idx !== -1 && argv[idx + 1]) {
+		return String(argv[idx + 1]).trim().toLowerCase() || "antigravity";
+	}
+	if (env.TURBO_HOST) {
+		return String(env.TURBO_HOST).trim().toLowerCase() || "antigravity";
+	}
+	return "antigravity";
+}
+
+const hostMode = detectHostMode();
+const isOpenCode = hostMode === "opencode";
+
+const HOST_LIMITS = isOpenCode
+	? {
+			defaultTimeoutMs: 90_000,
+			heavyDefaultTimeoutMs: 240_000,
+			maxTimeoutMs: 300_000,
+			runQuietDefaultTimeoutMs: 180_000,
+			defaultMaxOutputChars: 10_000,
+			maxOutputCharsCap: 12_000,
+		}
+	: {
+			defaultTimeoutMs: 60_000,
+			heavyDefaultTimeoutMs: 170_000,
+			maxTimeoutMs: 170_000,
+			runQuietDefaultTimeoutMs: 165_000,
+			defaultMaxOutputChars: 8_000,
+			maxOutputCharsCap: 9_000,
+		};
+
 const EXECUTE_DESCRIPTION = [
 	"USE INSTEAD OF chains of batch_search -> read_file -> batch_search: one call can grep, read N slices, astOutline/astExtract, and summarize in a single turn (replaces 3-20 round-trips and keeps raw dumps out of context).",
 	'Quick recipe: `const g = await grep("pat", { path: "src", limit: 60 }); const slices = await Promise.all(g.files.slice(0, 6).map(async f => [f, await read(f, { startLine: 1, endLine: 120 })])); return { hits: g.matches.slice(0, 30), slices };` (or `astExtract(file, ["sym"])` / `astOutline(file, { view: "signatures" })`).',
 	"Globals (all async — always await): `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
 	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
 	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
-	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), bgStart(cmd, opts?)/bgWait(jobId, opts?)/bgStatus(jobId?)/bgKill(jobId) (for >170s builds/tests with 0 async host <SYSTEM_MESSAGE>s), distill(data, opts?), digest(data, opts?), compact(logText, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash, 170s cap), bgStart(cmd, opts?)/bgWait(jobId, opts?) -> { jobId, running, ok, exitCode, timedOut, wallMs, tail: string[], logPath }/bgStatus(jobId?)/bgKill(jobId) (for >170s builds/tests with 0 async host <SYSTEM_MESSAGE>s), distill(data, opts?), digest(data, opts?), compact(logText, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
 	"tools.<name>(args), ALL_TOOLS, searchTools(q, opts?), describeTool(name), describeNamespace(ns),",
 	"text(val), image(val), console.*, exit(), store(k, v)/load(k),",
 	"mcp.{listServers,connect,disconnect,call,listResources,readResource}.",
 	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences) or raw Python when `lang: \"python\"` (no JS escaping needed).",
-	'Optional line 1 directive: `// @options: {"max_output_tokens": 4000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `bgStart`+`bgWait` for >170s finite builds/tests). Only text()/console.* or returned output reaches context.',
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 2000, "timeout_ms": 60000}` (host MCP cap is 180s; use `run_quiet` for 10-165s builds or `bgStart`+`bgWait` for >170s finite builds/tests). Only text()/console.* or returned output reaches context.',
 ].join(" ");
+
+const OPENCODE_EVAL_DESCRIPTION = [
+	"USE INSTEAD OF chains of shell/read/grep calls: one call can grep, read N slices, astOutline/astExtract, run quiet commands, and summarize in a single turn (replaces 3-20 round-trips and keeps raw dumps out of context).",
+	'Quick recipe: `const g = await grep("pat", { path: "src", limit: 60 }); const slices = await Promise.all(g.files.slice(0, 6).map(async f => [f, await read(f, { startLine: 1, endLine: 120 })])); return { hits: g.matches.slice(0, 30), slices };` (or `astExtract(file, ["sym"])` / `astOutline(file, { view: "signatures" })`).',
+	"Globals (all async — always await): `` $`cmd ${arg}` `` (.text(), .json(), .lines(), .nothrow(), .cwd(), .timeout(), .env(), $.pwsh),",
+	"read(path, opts?), readJson(path), write(path, content, opts?), edit(path, oldText, newText, opts?),",
+	"ls(dir?), glob(pattern, opts?), grep(pattern, opts?), astOutline(path, opts?), astSearch(pattern, opts?), astRewrite(pattern, rewrite, opts?), astScan(ruleYaml, opts?), astExtract(path, names, opts?),",
+	"runQuiet(cmd, opts?) (auto pwsh/bash), bgStart(cmd, opts?)/bgWait(jobId, opts?) -> { jobId, running, ok, exitCode, timedOut, wallMs, tail: string[], logPath }/bgStatus(jobId?)/bgKill(jobId),",
+	"distill(data, opts?), digest(data, opts?), compact(logText, opts?), bash(cmd, opts?)/pwsh(cmd, opts?)/python(code, opts?)/py(...) (return { stdout, stderr, exitCode, wallMs, truncated }),",
+	"text(val), image(val), console.*, exit(), store(k, v)/load(k).",
+	"Input `code` is raw JavaScript (async body: top-level `await` & `return` work; no markdown fences) or raw Python when `lang: \"python\"` (no JS escaping needed).",
+	'Optional line 1 directive: `// @options: {"max_output_tokens": 2500, "timeout_ms": 90000}`. Only text()/console.* or returned output reaches context.',
+].join(" ");
+
+const OPENCODE_RUN_DESCRIPTION =
+	"Run a build/test/check command (cargo, vitest, tsc, svelte-check, npm test) with auto pwsh/bash detection (defaults to pwsh on Windows), stripping ANSI/progress/compile noise and returning a compact summary or error block. Prefer over raw `shell` for noisy build or test commands.";
 
 const SEARCH_DESCRIPTION = [
 	"Zero-spawn BM25 search across local Code Mode helpers and all cached/enabled Antigravity plugin MCP tools",
@@ -59,15 +113,29 @@ function applyRootsList(roots) {
 	}
 }
 
-const mcpBridge = new McpBridge({
-	getRoots: () => currentRoots,
-});
-const { specs: localSpecs } = buildLocalTools(() => defaultCwd);
+const mcpBridge = isOpenCode
+	? new McpBridge({
+			configSources: [],
+			pluginsRoot: null,
+			userConfigPath: null,
+			pluginDataRoot: null,
+			cacheDir: null,
+			getRoots: () => currentRoots,
+		})
+	: new McpBridge({
+			getRoots: () => currentRoots,
+		});
+const { specs: localSpecs } = buildLocalTools(() => defaultCwd, { maxTimeoutMs: HOST_LIMITS.maxTimeoutMs });
 const searchEngine = new ToolSearchEngine({ localSpecs, mcpBridge });
 const runner = new CodeModeRunner({
 	mcpBridge,
 	searchEngine,
 	getDefaultCwd: () => defaultCwd,
+	defaultTimeoutMs: HOST_LIMITS.defaultTimeoutMs,
+	heavyDefaultTimeoutMs: HOST_LIMITS.heavyDefaultTimeoutMs,
+	maxTimeoutMs: HOST_LIMITS.maxTimeoutMs,
+	defaultMaxOutputChars: HOST_LIMITS.defaultMaxOutputChars,
+	maxOutputCharsCap: HOST_LIMITS.maxOutputCharsCap,
 });
 
 const server = new Server(
@@ -94,97 +162,135 @@ server.setNotificationHandler(RootsListChangedNotificationSchema, () => {
 	void refreshClientRoots();
 });
 
-server.setRequestHandler(ListToolsRequestSchema, async () => ({
-	tools: [
-		{
-			name: "execute",
-			description: EXECUTE_DESCRIPTION,
-			inputSchema: {
-				type: "object",
-				properties: {
-					code: {
-						type: "string",
-						description: "Raw JavaScript script body (top-level await and return supported; no markdown fences) or raw Python source when lang='python'.",
-					},
-					lang: {
-						type: "string",
-						enum: ["js", "python"],
-						description: "Execution language: 'js' (default QuickJS sandbox) or 'python' (direct UTF-8 Python without JS escaping).",
-					},
-					args: {
-						type: "array",
-						items: { type: "string" },
-						description: "Optional CLI arguments (sys.argv[1:]) when lang='python'.",
-					},
-					cwd: {
-						type: "string",
-						description: "Working directory override (defaults to active workspace root).",
-					},
-					timeoutMs: {
-						type: "integer",
-						minimum: 100,
-						maximum: 170000,
-						description: "Execution deadline in ms (default 60000, auto-170000 for runQuiet/cargo/tauri/vitest, max 170000 due to 180s host MCP cap).",
-					},
-					maxOutputChars: {
-						type: "integer",
-						minimum: 120,
-						maximum: 24000,
-						description: "Max inline characters before overflowing to a temp file (default 8000).",
+const EVAL_TOOL_SCHEMA = {
+	type: "object",
+	properties: {
+		code: {
+			type: "string",
+			description: "Raw JavaScript script body (top-level await and return supported; no markdown fences) or raw Python source when lang='python'.",
+		},
+		lang: {
+			type: "string",
+			enum: ["js", "python"],
+			description: "Execution language: 'js' (default QuickJS sandbox) or 'python' (direct UTF-8 Python without JS escaping).",
+		},
+		args: {
+			type: "array",
+			items: { type: "string" },
+			description: "Optional CLI arguments (sys.argv[1:]) when lang='python'.",
+		},
+		cwd: {
+			type: "string",
+			description: "Working directory override (defaults to active workspace root).",
+		},
+		timeoutMs: {
+			type: "integer",
+			minimum: 100,
+			maximum: HOST_LIMITS.maxTimeoutMs,
+			description: isOpenCode
+				? "Execution deadline in ms (default 90000, auto-240000 for build/test, max 300000)."
+				: "Execution deadline in ms (default 60000, auto-170000 for runQuiet/cargo/tauri/vitest, max 170000 due to 180s host MCP cap).",
+		},
+		maxOutputChars: {
+			type: "integer",
+			minimum: 120,
+			maximum: HOST_LIMITS.maxOutputCharsCap,
+			description: `Max inline characters before overflowing to a temp file (default ${HOST_LIMITS.defaultMaxOutputChars}, max ${HOST_LIMITS.maxOutputCharsCap}).`,
+		},
+		...(isOpenCode
+			? { toolSummary: { type: "string", description: "Optional short summary of the script." } }
+			: {}),
+	},
+	required: ["code"],
+};
+
+const RUN_QUIET_TOOL_SCHEMA = {
+	type: "object",
+	properties: {
+		command: { type: "string", description: "Shell command (defaults to pwsh on Windows; bash on POSIX or when POSIX-only syntax is used)." },
+		cwd: { type: "string", description: "Working directory override." },
+		timeoutMs: {
+			type: "integer",
+			minimum: 1000,
+			maximum: HOST_LIMITS.maxTimeoutMs,
+			description: isOpenCode
+				? "Timeout in ms (default 180000, max 300000)."
+				: "Timeout in ms (default 165000, max 170000 due to 180s host MCP cap).",
+		},
+		shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
+		maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
+		...(isOpenCode
+			? { toolSummary: { type: "string", description: "Optional short summary of the command." } }
+			: {}),
+	},
+	required: ["command"],
+};
+
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+	if (isOpenCode) {
+		return {
+			tools: [
+				{
+					name: "turbo_eval",
+					description: OPENCODE_EVAL_DESCRIPTION,
+					inputSchema: EVAL_TOOL_SCHEMA,
+				},
+				{
+					name: "turbo_run",
+					description: OPENCODE_RUN_DESCRIPTION,
+					inputSchema: RUN_QUIET_TOOL_SCHEMA,
+				},
+			],
+		};
+	}
+	return {
+		tools: [
+			{
+				name: "execute",
+				description: EXECUTE_DESCRIPTION,
+				inputSchema: EVAL_TOOL_SCHEMA,
+			},
+			{
+				name: "search_tools",
+				description: SEARCH_DESCRIPTION,
+				inputSchema: {
+					type: "object",
+					properties: {
+						query: {
+							type: "string",
+							description: "Keyword or natural-language query (omit or empty to list tools).",
+						},
+						namespace: {
+							type: "string",
+							description: "Optional namespace or MCP server filter (e.g., fs, shell, mcp, codemode, context7).",
+						},
+						detail: {
+							type: "string",
+							enum: ["summary", "signatures", "full"],
+							description: "Output detail level (default: signatures).",
+						},
+						limit: {
+							type: "integer",
+							minimum: 1,
+							maximum: 100,
+							description: "Maximum tools to return (default: 6).",
+						},
 					},
 				},
-				required: ["code"],
 			},
-		},
-		{
-			name: "search_tools",
-			description: SEARCH_DESCRIPTION,
-			inputSchema: {
-				type: "object",
-				properties: {
-					query: {
-						type: "string",
-						description: "Keyword or natural-language query (omit or empty to list tools).",
-					},
-					namespace: {
-						type: "string",
-						description: "Optional namespace or MCP server filter (e.g., fs, shell, mcp, codemode, context7).",
-					},
-					detail: {
-						type: "string",
-						enum: ["summary", "signatures", "full"],
-						description: "Output detail level (default: signatures).",
-					},
-					limit: {
-						type: "integer",
-						minimum: 1,
-						maximum: 100,
-						description: "Maximum tools to return (default: 6).",
-					},
-				},
+			{
+				name: "run_quiet",
+				description: RUN_QUIET_DESCRIPTION,
+				inputSchema: RUN_QUIET_TOOL_SCHEMA,
 			},
-		},
-		{
-			name: "run_quiet",
-			description: RUN_QUIET_DESCRIPTION,
-			inputSchema: {
-				type: "object",
-				properties: {
-					command: { type: "string", description: "Shell command (PowerShell or Bash auto-detected)." },
-					cwd: { type: "string", description: "Working directory override." },
-					timeoutMs: { type: "integer", minimum: 1000, maximum: 170000, description: "Timeout in ms (default 165000, max 170000 due to 180s host MCP cap)." },
-					shell: { type: "string", enum: ["auto", "pwsh", "bash"], description: "Shell mode (default: auto)." },
-					maxLines: { type: "integer", minimum: 5, maximum: 120, description: "Max error/summary lines returned (default 35)." },
-				},
-			},
-		},
-	],
-}));
+		],
+	};
+});
 
 server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 	const { name, arguments: args = {} } = request.params;
 
-	if (name === "search_tools") {
+	if (!isOpenCode && name === "search_tools") {
 		try {
 			const report = searchEngine.formatSearchReport({
 				query: typeof args.query === "string" ? args.query : "",
@@ -201,10 +307,10 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 		}
 	}
 
-	if (name === "execute") {
+	if (isOpenCode ? name === "turbo_eval" : name === "execute") {
 		if (typeof args.code !== "string" || args.code.trim() === "") {
 			return {
-				content: [{ type: "text", text: "execute requires a non-empty `code` JavaScript string." }],
+				content: [{ type: "text", text: `${name} requires a non-empty \`code\` JavaScript string.` }],
 				isError: true,
 			};
 		}
@@ -238,7 +344,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 		};
 	}
 
-	if (name === "run_quiet") {
+	if (isOpenCode ? name === "turbo_run" : name === "run_quiet") {
 		const command =
 			typeof args.command === "string" && args.command.trim() !== ""
 				? args.command
@@ -247,7 +353,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 					: "";
 		if (!command) {
 			return {
-				content: [{ type: "text", text: "run_quiet requires a non-empty `command` string." }],
+				content: [{ type: "text", text: `${name} requires a non-empty \`command\` string.` }],
 				isError: true,
 			};
 		}
@@ -258,7 +364,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 			const res = await execRunQuiet(defaultCwd, {
 				command,
 				cwd: typeof args.cwd === "string" ? path.resolve(defaultCwd, args.cwd) : undefined,
-				timeoutMs: args.timeoutMs,
+				timeoutMs: args.timeoutMs ?? HOST_LIMITS.runQuietDefaultTimeoutMs,
+				maxTimeoutMs: HOST_LIMITS.maxTimeoutMs,
 				shell: args.shell,
 				maxLines: args.maxLines,
 			}, extra?.signal);
@@ -268,7 +375,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
 			};
 		} catch (error) {
 			return {
-				content: [{ type: "text", text: `run_quiet error: ${error.message}` }],
+				content: [{ type: "text", text: `${name} error: ${error.message}` }],
 				isError: true,
 			};
 		}
