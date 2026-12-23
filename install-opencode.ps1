@@ -4,9 +4,10 @@ Installs:
   1. opencode/plugins/subagent-guard.js -> %USERPROFILE%\.config\opencode\plugins\
   2. (Optional) Copies plugins/agy-turbo into %USERPROFILE%\.local\share\opencode\agy-turbo\
      (or uses -AgyTurboDir to point at an existing install).
-  3. Registers `agy-turbo` MCP server (`node .../src/server.mjs --host=opencode`)
-     in %USERPROFILE%\.config\opencode\opencode.jsonc (or prints the snippet if JSONC comments prevent safe rewrite).
-  4. Prints short agent instructions from opencode/AGENTS.md to add to your OpenCode AGENTS.md.
+  3. Copies opencode/AGENTS.md -> %USERPROFILE%\.config\opencode\AGY-TURBO-AGENTS.md.
+  4. Registers `agy-turbo` MCP server (`node .../src/server.mjs --host=opencode`)
+     and wires `AGY-TURBO-AGENTS.md` into `"instructions"` in
+     %USERPROFILE%\.config\opencode\opencode.jsonc.
 #>
 param(
     [string]$AgyTurboDir,
@@ -69,7 +70,15 @@ if (-not (Test-Path $serverPath)) {
 
 $nodeExe = (Get-Command node -ErrorAction Stop).Source
 
-# 3. Configure opencode.jsonc (direct under "mcp" — matches OpenCode v2.6.7 local MCP format)
+# 3. Copy OpenCode agent instructions file
+$agentsSrc = Join-Path $RepoRoot 'opencode\AGENTS.md'
+$agentsDst = Join-Path $OpenCodeConfigDir 'AGY-TURBO-AGENTS.md'
+if (Test-Path $agentsSrc) {
+    Copy-Item -Path $agentsSrc -Destination $agentsDst -Force
+    Write-Host "[OK] Copied agent instructions -> $agentsDst" -ForegroundColor Green
+}
+
+# 4. Configure opencode.jsonc (direct under "mcp" + wire AGY-TURBO-AGENTS.md in "instructions")
 $cfgPath = Join-Path $OpenCodeConfigDir 'opencode.jsonc'
 $snippet = [ordered]@{
     type    = 'local'
@@ -85,11 +94,14 @@ if (-not $SkipConfigEdit -and (Test-Path $cfgPath)) {
     $raw = Get-Content -Path $cfgPath -Raw -Encoding UTF8
     if ($raw.Length -gt 0 -and [int]$raw[0] -eq 0xFEFF) { $raw = $raw.Substring(1) }
     $eol = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
-    if ($raw -match '"agy-turbo"\s*:') {
+    $updated = $raw
+    $changed = $false
+
+    if ($updated -match '"agy-turbo"\s*:') {
         Write-Host "[INFO] opencode.jsonc already contains an 'agy-turbo' MCP entry; leaving it untouched." -ForegroundColor Yellow
     } else {
         $pattern = '(?m)^(\s*)"mcp"\s*:\s*\{(\s*\})?'
-        $match = [regex]::Match($raw, $pattern)
+        $match = [regex]::Match($updated, $pattern)
         if ($match.Success) {
             $isEmpty = $match.Groups[2].Success
             $comma = if ($isEmpty) { '' } else { ',' }
@@ -113,24 +125,59 @@ if (-not $SkipConfigEdit -and (Test-Path $cfgPath)) {
                 }
                 return "$indent`"mcp`": {$eol$entryBlock"
             }
-            $updated = ([regex]$pattern).Replace($raw, $evaluator, 1)
-            Copy-Item -Path $cfgPath -Destination "$cfgPath.bak-agy-economic" -Force
-            [System.IO.File]::WriteAllText($cfgPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
-            Write-Host "[OK] Added 'agy-turbo' to $cfgPath (backup: $cfgPath.bak-agy-economic)" -ForegroundColor Green
+            $updated = ([regex]$pattern).Replace($updated, $evaluator, 1)
+            $changed = $true
+            Write-Host "[OK] Added 'agy-turbo' MCP entry to $cfgPath" -ForegroundColor Green
         } else {
             Write-Host "[WARN] Could not locate top-level `"mcp`": { in $cfgPath; please add the snippet manually." -ForegroundColor Yellow
         }
     }
-}
 
-# 4. Copy OpenCode agent instructions reference
-$agentsSrc = Join-Path $RepoRoot 'opencode\AGENTS.md'
-if (Test-Path $agentsSrc) {
-    $agentsDst = Join-Path $OpenCodeConfigDir 'AGY-TURBO-AGENTS.md'
-    Copy-Item -Path $agentsSrc -Destination $agentsDst -Force
-    Write-Host "[OK] Copied agent instructions reference -> $agentsDst" -ForegroundColor Green
-    Write-Host "     Include or merge its rules into your project/global AGENTS.md so models prefer turbo_eval / turbo_run."
+    if (Test-Path $agentsDst) {
+        $agentsJson = ConvertTo-Json $agentsDst
+        if ($updated -match '(?i)AGY-TURBO-AGENTS\.md') {
+            Write-Host "[INFO] opencode.jsonc already references AGY-TURBO-AGENTS.md; leaving `"instructions`" untouched." -ForegroundColor Yellow
+        } else {
+            $instPattern = '(?m)^(\s*)"instructions"\s*:\s*\[(\s*\])?'
+            $instMatch = [regex]::Match($updated, $instPattern)
+            if ($instMatch.Success) {
+                $isEmptyInst = $instMatch.Groups[2].Success
+                $instEval = [System.Text.RegularExpressions.MatchEvaluator]{
+                    param($m)
+                    $indent = $m.Groups[1].Value
+                    if ($isEmptyInst) {
+                        return "$indent`"instructions`": [$eol$indent  $agentsJson$eol$indent]"
+                    }
+                    return "$indent`"instructions`": [$eol$indent  $agentsJson,"
+                }
+                $updated = ([regex]$instPattern).Replace($updated, $instEval, 1)
+                $changed = $true
+                Write-Host "[OK] Added AGY-TURBO-AGENTS.md to existing `"instructions`" in $cfgPath" -ForegroundColor Green
+            } else {
+                $mcpKeyPattern = '(?m)^(\s*)"mcp"\s*:'
+                $mcpKeyMatch = [regex]::Match($updated, $mcpKeyPattern)
+                if ($mcpKeyMatch.Success) {
+                    $mcpKeyEval = [System.Text.RegularExpressions.MatchEvaluator]{
+                        param($m)
+                        $indent = $m.Groups[1].Value
+                        return "$indent`"instructions`": [$eol$indent  $agentsJson$eol$indent],$eol$($m.Value)"
+                    }
+                    $updated = ([regex]$mcpKeyPattern).Replace($updated, $mcpKeyEval, 1)
+                    $changed = $true
+                    Write-Host "[OK] Added `"instructions`" with AGY-TURBO-AGENTS.md to $cfgPath" -ForegroundColor Green
+                } else {
+                    Write-Host "[WARN] Could not locate `"instructions`" or `"mcp`" in $cfgPath; please add `"instructions`": [$agentsJson] manually." -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+
+    if ($changed) {
+        Copy-Item -Path $cfgPath -Destination "$cfgPath.bak-agy-economic" -Force
+        [System.IO.File]::WriteAllText($cfgPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
+        Write-Host "[OK] Saved $cfgPath (backup: $cfgPath.bak-agy-economic)" -ForegroundColor Green
+    }
 }
 
 Write-Host ""
-Write-Host "[DONE] Restart OpenCode to load subagent-guard.js and agy-turbo (--host=opencode)." -ForegroundColor Green
+Write-Host "[DONE] Restart OpenCode to load subagent-guard.js, AGY-TURBO-AGENTS.md, and agy-turbo (--host=opencode)." -ForegroundColor Green

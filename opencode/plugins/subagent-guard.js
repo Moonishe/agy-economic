@@ -98,58 +98,83 @@ function stripPatternDeep(schema) {
 	return { schema: changed ? next : schema, changed };
 }
 
+function sanitizeToolDefinition(tool) {
+	if (!tool || typeof tool !== "object") return { tool, changed: false };
+	const next = { ...tool };
+	let toolChanged = false;
+	if (next.strict === true) {
+		next.strict = false;
+		toolChanged = true;
+	}
+	if (typeof next.description === "string" && !next.description.includes("OMIT sessionID")) {
+		next.description = `${next.description.trimEnd()}\n\n${SCHEMA_HINT}`;
+		toolChanged = true;
+	}
+	for (const schemaKey of ["inputSchema", "parameters"]) {
+		const rawSchema = next[schemaKey];
+		if (!rawSchema || typeof rawSchema !== "object") continue;
+		const schema = { ...rawSchema };
+		let schemaChanged = false;
+		if (Array.isArray(schema.required)) {
+			const filtered = schema.required.filter((k) => k !== "sessionID" && k !== "session_id" && k !== "model");
+			if (filtered.length !== schema.required.length) {
+				schema.required = filtered;
+				schemaChanged = true;
+			}
+		}
+		if (schema.properties && typeof schema.properties === "object") {
+			const props = { ...schema.properties };
+			for (const key of ["sessionID", "session_id"]) {
+				if (props[key] && typeof props[key] === "object") {
+					const res = stripPatternDeep(props[key]);
+					if (res.changed) {
+						props[key] = res.schema;
+						schemaChanged = true;
+					}
+				}
+			}
+			if (schemaChanged) schema.properties = props;
+		}
+		if (schemaChanged) {
+			next[schemaKey] = schema;
+			toolChanged = true;
+		}
+	}
+	return { tool: toolChanged ? next : tool, changed: toolChanged };
+}
+
 function sanitizeCallOptions(options) {
 	if (!options || !Array.isArray(options.tools)) return options;
 	let anyChanged = false;
 	const nextTools = options.tools.map((tool) => {
 		if (!tool || tool.type !== "function" || !SUBAGENT_TOOLS.has(tool.name)) return tool;
-
-		const next = { ...tool };
-		let toolChanged = false;
-		if (next.strict === true) {
-			next.strict = false;
-			toolChanged = true;
-		}
-		if (typeof next.description === "string" && !next.description.includes("OMIT sessionID")) {
-			next.description = `${next.description.trimEnd()}\n\n${SCHEMA_HINT}`;
-			toolChanged = true;
-		}
-		if (next.inputSchema && typeof next.inputSchema === "object") {
-			const schema = { ...next.inputSchema };
-			let schemaChanged = false;
-			if (Array.isArray(schema.required)) {
-				const filtered = schema.required.filter((k) => k !== "sessionID" && k !== "session_id" && k !== "model");
-				if (filtered.length !== schema.required.length) {
-					schema.required = filtered;
-					schemaChanged = true;
-				}
-			}
-			if (schema.properties && typeof schema.properties === "object") {
-				const props = { ...schema.properties };
-				for (const key of ["sessionID", "session_id"]) {
-					if (props[key] && typeof props[key] === "object") {
-						const res = stripPatternDeep(props[key]);
-						if (res.changed) {
-							props[key] = res.schema;
-							schemaChanged = true;
-						}
-					}
-				}
-				if (schemaChanged) schema.properties = props;
-			}
-			if (schemaChanged) {
-				next.inputSchema = schema;
-				toolChanged = true;
-			}
-		}
-		if (toolChanged) {
-			anyChanged = true;
-			return next;
-		}
-		return tool;
+		const res = sanitizeToolDefinition(tool);
+		if (res.changed) anyChanged = true;
+		return res.tool;
 	});
 
 	return anyChanged ? { ...options, tools: nextTools } : options;
+}
+
+function onToolExecuteBefore(event) {
+	if (!event || !SUBAGENT_TOOLS.has(event.tool)) return;
+	if (!event.input || typeof event.input !== "object" || Array.isArray(event.input)) return;
+	const clone = { ...event.input };
+	if (sanitizeSubagentArgsObj(clone)) {
+		event.input = clone;
+	}
+}
+
+function onSessionContext(ctx) {
+	if (!ctx || !ctx.tools || typeof ctx.tools !== "object") return;
+	for (const name of SUBAGENT_TOOLS) {
+		const tool = ctx.tools[name];
+		if (!tool || typeof tool !== "object") continue;
+		const res = sanitizeToolDefinition(tool);
+		if (res.changed) {
+			Object.assign(tool, res.tool);
+		}
+	}
 }
 
 function isLanguageModel(obj) {
@@ -247,22 +272,58 @@ function wrapSdk(sdk) {
 	return proxy;
 }
 
+function onSdkHook(input) {
+	if (input?.sdk) {
+		input.sdk = wrapSdk(input.sdk);
+	}
+}
+
+function onLanguageHook(input) {
+	if (!input) return;
+	if (input.language) {
+		input.language = wrapLanguageModel(input.language);
+		return;
+	}
+	const modelId = input.model?.modelID ?? input.model?.id;
+	if (!modelId || !input.sdk) return;
+	try {
+		let raw;
+		if (typeof input.sdk.languageModel === "function") {
+			raw = input.sdk.languageModel(modelId);
+		} else if (typeof input.sdk === "function") {
+			raw = input.sdk(modelId);
+		}
+		if (isLanguageModel(raw)) {
+			input.language = wrapLanguageModel(raw);
+		}
+	} catch {
+		// Leave input.language untouched for providers that construct models in later hooks.
+	}
+}
+
 export default {
 	id: "subagent-guard",
 	async setup(context) {
-		if (context?.aisdk?.sdk) {
-			await context.aisdk.sdk((input) => {
-				if (input?.sdk) {
-					input.sdk = wrapSdk(input.sdk);
-				}
-			});
+		// Primary provider-agnostic path in OpenCode v2.6.7 (works for native @opencode/ai/providers/* and AISDK).
+		if (typeof context?.tool?.hook === "function") {
+			await context.tool.hook("execute.before", onToolExecuteBefore);
 		}
-		if (context?.aisdk?.language) {
-			await context.aisdk.language((input) => {
-				if (input?.language) {
-					input.language = wrapLanguageModel(input.language);
-				}
-			});
+		if (typeof context?.session?.hook === "function") {
+			await context.session.hook("context", onSessionContext);
+			await context.session.hook("generate", onSessionContext);
+		}
+		// Secondary belt-and-suspenders layer for AISDK-backed providers.
+		if (typeof context?.aisdk?.hook === "function") {
+			await context.aisdk.hook("sdk", onSdkHook);
+			await context.aisdk.hook("language", onLanguageHook);
+			return;
+		}
+		// Fallback for harnesses exposing aisdk.sdk / aisdk.language directly.
+		if (typeof context?.aisdk?.sdk === "function") {
+			await context.aisdk.sdk(onSdkHook);
+		}
+		if (typeof context?.aisdk?.language === "function") {
+			await context.aisdk.language(onLanguageHook);
 		}
 	},
 };

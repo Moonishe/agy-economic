@@ -7,17 +7,27 @@ const VALID_SESSION_ID = "ses_1a2b3c4d5e6fAbCdEf01234567"; // 4 + 12 hex + 14 al
 async function setupHarness() {
 	let sdkHook = null;
 	let languageHook = null;
+	let toolBeforeHook = null;
+	const sessionHooks = {};
 	await plugin.setup({
-		aisdk: {
-			async sdk(fn) {
-				sdkHook = fn;
+		tool: {
+			async hook(kind, fn) {
+				if (kind === "execute.before") toolBeforeHook = fn;
 			},
-			async language(fn) {
-				languageHook = fn;
+		},
+		session: {
+			async hook(kind, fn) {
+				sessionHooks[kind] = fn;
+			},
+		},
+		aisdk: {
+			async hook(kind, fn) {
+				if (kind === "sdk") sdkHook = fn;
+				if (kind === "language") languageHook = fn;
 			},
 		},
 	});
-	return { sdkHook, languageHook };
+	return { sdkHook, languageHook, toolBeforeHook, sessionHooks };
 }
 
 function makeSubagentTool(overrides = {}) {
@@ -278,5 +288,73 @@ describe("subagent-guard OpenCode v2 plugin", () => {
 		const props = seenOptions.tools[0].inputSchema.properties;
 		assert.equal("pattern" in props.sessionID.anyOf[0], false);
 		assert.equal("pattern" in props.session_id.oneOf[0], false);
+	});
+
+	it("resolves language from sdk.languageModel when OpenCode passes language=undefined", async () => {
+		const { languageHook } = await setupHarness();
+		let requestedModelId = null;
+		const rawModel = {
+			async doGenerate() {
+				return {
+					content: [
+						{
+							type: "tool-call",
+							toolName: "subagent",
+							input: JSON.stringify({ prompt: "go", sessionID: "ses", model: "" }),
+						},
+					],
+				};
+			},
+		};
+		const input = {
+			model: { id: "gpt-6.3-astra", modelID: "gpt-6.3-astra" },
+			sdk: {
+				languageModel(id) {
+					requestedModelId = id;
+					return rawModel;
+				},
+			},
+			language: undefined,
+		};
+		languageHook(input);
+		assert.equal(requestedModelId, "gpt-6.3-astra");
+		assert.ok(input.language);
+		const res = await input.language.doGenerate({});
+		assert.deepEqual(JSON.parse(res.content[0].input), { prompt: "go" });
+	});
+
+	it("sanitizes subagent input in provider-agnostic tool.hook('execute.before') and session.hook('context')", async () => {
+		const { toolBeforeHook, sessionHooks } = await setupHarness();
+		assert.equal(typeof toolBeforeHook, "function");
+		assert.equal(typeof sessionHooks.context, "function");
+
+		const badEvent = {
+			tool: "subagent",
+			input: { agent: "explore", description: "t", prompt: "hi", sessionID: "ses", model: "" },
+		};
+		toolBeforeHook(badEvent);
+		assert.deepEqual(badEvent.input, { agent: "explore", description: "t", prompt: "hi" });
+
+		const goodEvent = {
+			tool: "subagent",
+			input: { agent: "explore", prompt: "hi", sessionID: ` ${VALID_SESSION_ID} `, model: "gpt-6.3-astra" },
+		};
+		toolBeforeHook(goodEvent);
+		assert.deepEqual(goodEvent.input, {
+			agent: "explore",
+			prompt: "hi",
+			sessionID: VALID_SESSION_ID,
+			model: "gpt-6.3-astra",
+		});
+
+		const otherTool = { tool: "shell", input: { sessionID: "ses", model: "" } };
+		toolBeforeHook(otherTool);
+		assert.deepEqual(otherTool.input, { sessionID: "ses", model: "" });
+
+		const ctx = { tools: { subagent: makeSubagentTool() } };
+		sessionHooks.context(ctx);
+		assert.equal(ctx.tools.subagent.strict, false);
+		assert.match(ctx.tools.subagent.description, /OMIT sessionID/);
+		assert.equal("pattern" in ctx.tools.subagent.inputSchema.properties.sessionID, false);
 	});
 });
