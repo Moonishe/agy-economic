@@ -1,7 +1,7 @@
 ﻿<#
 agy-economic - OpenCode installer (Windows PowerShell).
 Installs:
-  1. opencode/plugins/subagent-guard.js -> %USERPROFILE%\.config\opencode\plugins\
+  1. opencode/plugins/subagent-guard.js & auto-fallback.js -> %USERPROFILE%\.config\opencode\plugins\
   2. (Optional) Copies plugins/agy-turbo into %USERPROFILE%\.local\share\opencode\agy-turbo\
      (or uses -AgyTurboDir to point at an existing install).
   3. Copies opencode/AGENTS.md -> %USERPROFILE%\.config\opencode\AGY-TURBO-AGENTS.md.
@@ -22,12 +22,14 @@ $RepoRoot = $PSScriptRoot
 $PluginsDst = Join-Path $OpenCodeConfigDir 'plugins'
 New-Item -ItemType Directory -Force -Path $PluginsDst | Out-Null
 
-# 1. Install subagent-guard.js plugin
-$guardSrc = Join-Path $RepoRoot 'opencode\plugins\subagent-guard.js'
-$guardDst = Join-Path $PluginsDst 'subagent-guard.js'
-if (-not (Test-Path $guardSrc)) { throw "Missing plugin file: $guardSrc" }
-Copy-Item -Path $guardSrc -Destination $guardDst -Force
-Write-Host "[OK] Installed subagent-guard.js -> $guardDst" -ForegroundColor Green
+# 1. Install OpenCode v2 local plugins (subagent-guard.js, auto-fallback.js)
+foreach ($pluginName in @('subagent-guard.js', 'auto-fallback.js')) {
+    $pluginSrc = Join-Path $RepoRoot "opencode\plugins\$pluginName"
+    $pluginDst = Join-Path $PluginsDst $pluginName
+    if (-not (Test-Path $pluginSrc)) { throw "Missing plugin file: $pluginSrc" }
+    Copy-Item -Path $pluginSrc -Destination $pluginDst -Force
+    Write-Host "[OK] Installed $pluginName -> $pluginDst" -ForegroundColor Green
+}
 
 # 2. Resolve agy-turbo directory
 if (-not $AgyTurboDir) {
