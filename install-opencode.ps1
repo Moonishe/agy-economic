@@ -107,21 +107,22 @@ if (-not $SkipConfigEdit -and (Test-Path $cfgPath)) {
         if ($match.Success) {
             $isEmpty = $match.Groups[2].Success
             $comma = if ($isEmpty) { '' } else { ',' }
-            $entryLines = @(
-                '    "agy-turbo": {',
-                '      "type": "local",',
-                '      "command": [',
-                "        $(ConvertTo-Json $nodeExe),",
-                "        $(ConvertTo-Json $serverPath),",
-                '        "--host=opencode"',
-                '      ],',
-                '      "enabled": true',
-                "    }$comma"
-            )
-            $entryBlock = ($entryLines -join $eol)
             $evaluator = [System.Text.RegularExpressions.MatchEvaluator]{
                 param($m)
                 $indent = $m.Groups[1].Value
+                $innerIndent = "$indent  "
+                $entryLines = @(
+                    "$innerIndent`"agy-turbo`": {",
+                    "$innerIndent  `"type`": `"local`",",
+                    "$innerIndent  `"command`": [",
+                    "$innerIndent    $(ConvertTo-Json $nodeExe),",
+                    "$innerIndent    $(ConvertTo-Json $serverPath),",
+                    "$innerIndent    `"--host=opencode`"",
+                    "$innerIndent  ],",
+                    "$innerIndent  `"enabled`": true",
+                    "$innerIndent}$comma"
+                )
+                $entryBlock = ($entryLines -join $eol)
                 if ($isEmpty) {
                     return "$indent`"mcp`": {$eol$entryBlock$eol$indent}"
                 }
@@ -175,11 +176,16 @@ if (-not $SkipConfigEdit -and (Test-Path $cfgPath)) {
     }
 
     if ($changed) {
-        Copy-Item -Path $cfgPath -Destination "$cfgPath.bak-agy-economic" -Force
+        $bakPath = "$cfgPath.bak-agy-economic"
+        if (-not (Test-Path $bakPath)) {
+            Copy-Item -Path $cfgPath -Destination $bakPath -Force
+        }
         [System.IO.File]::WriteAllText($cfgPath, $updated, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Host "[OK] Saved $cfgPath (backup: $cfgPath.bak-agy-economic)" -ForegroundColor Green
+        Write-Host "[OK] Saved $cfgPath (backup: $bakPath)" -ForegroundColor Green
     }
+} elseif (-not $SkipConfigEdit -and -not (Test-Path $cfgPath)) {
+    Write-Host "[WARN] $cfgPath not found; skipped automatic MCP & instructions wiring." -ForegroundColor Yellow
 }
 
 Write-Host ""
-Write-Host "[DONE] Restart OpenCode to load subagent-guard.js, AGY-TURBO-AGENTS.md, and agy-turbo (--host=opencode)." -ForegroundColor Green
+Write-Host "[DONE] Restart OpenCode to load subagent-guard.js, auto-fallback.js, AGY-TURBO-AGENTS.md, and agy-turbo (--host=opencode)." -ForegroundColor Green

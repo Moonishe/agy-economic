@@ -32,8 +32,11 @@ const SUBSCRIBED_EVENTS = [
 ];
 
 const BACKOFF_MS = [4000, 8000, 15000, 25000, 40000, 60000];
+const STREAM_RECONNECT_MS = [2000, 5000, 10000, 20000, 30000];
 const SWITCH_PROVIDER_AFTER_FAILURES = 2;
 const GENERIC_400_COMPACT_THRESHOLD = 3;
+const COMPACT_WATCHDOG_MS = 90_000;
+const DEFER_BUSY_MS = 3000;
 
 const COMPACTION_ERROR_RX =
 	/100\s*ответов|около\s*100|\/compact|ограничил\s+длину|session\s+length|too\s+many\s+turns|conversation\s+too\s+long|context[\s_-]*length|context[\s_-]*overflow|maximum\s+context|too\s+many\s+tokens|prompt\s+is\s+too\s+long|input\s+is\s+too\s+long|token\s+limit|request\s+too\s+large|payload\s+too\s+large/i;
@@ -99,6 +102,18 @@ export function computeBackoffMs(attempt, jitterFn = Math.random) {
 	return Math.max(500, Math.round(base * jitter));
 }
 
+function supportsVariant(variants, targetVariant) {
+	if (!variants) return true;
+	if (Array.isArray(variants)) {
+		if (variants.length === 0) return true;
+		return variants.some((v) => (typeof v === "string" ? v === targetVariant : v && typeof v === "object" && v.id === targetVariant));
+	}
+	if (typeof variants === "object") {
+		return targetVariant in variants;
+	}
+	return false;
+}
+
 export function pickFallbackModel(currentModel, availableModels) {
 	if (!currentModel || typeof currentModel !== "object") return null;
 	const currentProvider = currentModel.providerID;
@@ -109,6 +124,8 @@ export function pickFallbackModel(currentModel, availableModels) {
 	const equivalents = availableModels
 		.filter((m) => {
 			if (!m || typeof m !== "object") return false;
+			if (m.enabled === false) return false;
+			if (m.status === "deprecated" || m.status === "disabled") return false;
 			const pid = m.providerID ?? m.ref?.providerID;
 			const mid = m.id ?? m.modelID ?? m.ref?.id;
 			if (!pid || !mid) return false;
@@ -121,37 +138,41 @@ export function pickFallbackModel(currentModel, availableModels) {
 		}))
 		.sort((a, b) => `${a.providerID}/${a.id}`.localeCompare(`${b.providerID}/${b.id}`));
 
-	// Deduplicate by providerID/id
-	const unique = [];
-	const seen = new Set();
+	// Deduplicate by providerID so one provider with 2 aliases cannot block rotation.
+	const byProvider = [];
+	const seenProviders = new Set();
 	for (const item of equivalents) {
-		const key = `${item.providerID}/${item.id}`;
-		if (seen.has(key)) continue;
-		seen.add(key);
-		unique.push(item);
+		if (seenProviders.has(item.providerID)) continue;
+		seenProviders.add(item.providerID);
+		byProvider.push(item);
 	}
-	if (unique.length < 2) return null;
+	if (byProvider.length < 2) return null;
 
-	const currentIdx = unique.findIndex((m) => m.providerID === currentProvider);
-	const next = unique[(currentIdx + 1) % unique.length];
+	const currentIdx = byProvider.findIndex((m) => m.providerID === currentProvider);
+	const next = byProvider[(currentIdx + 1) % byProvider.length];
 	if (!next || next.providerID === currentProvider) return null;
 
 	const result = { providerID: next.providerID, id: next.id };
-	if (typeof currentModel.variant === "string" && currentModel.variant) {
-		if (!next.variants || (Array.isArray(next.variants) ? next.variants.includes(currentModel.variant) : currentModel.variant in next.variants)) {
-			result.variant = currentModel.variant;
-		}
+	if (typeof currentModel.variant === "string" && currentModel.variant && supportsVariant(next.variants, currentModel.variant)) {
+		result.variant = currentModel.variant;
 	}
 	return result;
 }
 
 function getGlobalStore(customStore) {
-	if (customStore) return customStore;
+	if (customStore) {
+		if (!customStore.controllers) customStore.controllers = new Map();
+		return customStore;
+	}
 	if (!globalThis[GLOBAL_STORE_KEY]) {
 		globalThis[GLOBAL_STORE_KEY] = {
 			sessions: new Map(),
 			seenEvents: new Set(),
+			controllers: new Map(),
 		};
+	}
+	if (!globalThis[GLOBAL_STORE_KEY].controllers) {
+		globalThis[GLOBAL_STORE_KEY].controllers = new Map();
 	}
 	return globalThis[GLOBAL_STORE_KEY];
 }
@@ -167,6 +188,7 @@ function getSessionState(store, sessionID) {
 			pendingResumeAfterCompact: false,
 			timer: null,
 			ownerId: null,
+			pendingAction: null,
 			inFlight: false,
 		};
 		store.sessions.set(sessionID, state);
@@ -174,12 +196,12 @@ function getSessionState(store, sessionID) {
 	return state;
 }
 
-function cancelTimer(state) {
-	if (state && state.timer) {
-		clearTimeout(state.timer);
-		state.timer = null;
-		state.ownerId = null;
-	}
+function isNotFoundError(err) {
+	if (!err) return false;
+	if (err._tag === "SessionNotFoundError" || err._tag === "NotFoundError") return true;
+	if (err.status === 404 || err.statusCode === 404) return true;
+	const msg = typeof err.message === "string" ? err.message : String(err);
+	return /session\s+not\s+found|404/i.test(msg);
 }
 
 function extractSessionID(event) {
@@ -194,6 +216,9 @@ function unwrapData(res) {
 }
 
 function isSessionRunning(info) {
+	if (info?.outcome === "failed" && typeof info?.time?.idle !== "number") {
+		return false;
+	}
 	const busy = info?.time?.busy;
 	const idle = info?.time?.idle;
 	if (typeof busy !== "number") return false;
@@ -209,6 +234,9 @@ export function createAutoFallbackController(context, options = {}) {
 	const clearTimerFn = options.clearTimeout ?? clearTimeout;
 	const jitterFn = options.jitterFn ?? Math.random;
 	const computeDelay = options.computeDelay ?? ((attempt) => computeBackoffMs(attempt, jitterFn));
+	const compactWatchdogMs = options.compactWatchdogMs ?? COMPACT_WATCHDOG_MS;
+	const deferBusyMs = options.deferBusyMs ?? DEFER_BUSY_MS;
+	const logError = options.logError ?? ((...args) => console.error("[auto-fallback]", ...args));
 	let disposed = false;
 
 	function clearSessionTimer(state) {
@@ -216,7 +244,20 @@ export function createAutoFallbackController(context, options = {}) {
 			clearTimerFn(state.timer);
 			state.timer = null;
 			state.ownerId = null;
+			state.pendingAction = null;
 		}
+	}
+
+	function armTimer(sessionID, state, delayMs, action, fn) {
+		clearSessionTimer(state);
+		state.ownerId = instanceId;
+		state.pendingAction = action;
+		state.timer = setTimer(() => {
+			state.timer = null;
+			state.ownerId = null;
+			state.pendingAction = null;
+			return fn();
+		}, delayMs);
 	}
 
 	async function maybeSwitchFallbackProvider(sessionID, info, state) {
@@ -233,28 +274,41 @@ export function createAutoFallbackController(context, options = {}) {
 			await context.session.switchModel({ sessionID, model: fallback });
 			state.providerFailures = 0;
 			return true;
-		} catch {
+		} catch (err) {
+			logError(sessionID, "switchModel failed", err);
 			return false;
+		}
+	}
+
+	async function inspectSession(sessionID) {
+		if (typeof context?.session?.get !== "function") return { exists: true, info: null };
+		try {
+			const info = unwrapData(await context.session.get({ sessionID }));
+			return { exists: true, info };
+		} catch (err) {
+			if (isNotFoundError(err)) {
+				store.sessions.delete(sessionID);
+				return { exists: false, info: null };
+			}
+			throw err;
 		}
 	}
 
 	async function executeRecovery(sessionID, { needsCompact, reasonSummary }) {
 		if (disposed) return;
 		const state = getSessionState(store, sessionID);
-		if (state.userInterrupted || state.inFlight) return;
+		if (state.userInterrupted) return;
+		if (state.inFlight) {
+			armTimer(sessionID, state, deferBusyMs, { kind: "recover", needsCompact, reasonSummary }, () =>
+				executeRecovery(sessionID, { needsCompact, reasonSummary }),
+			);
+			return;
+		}
 		state.inFlight = true;
 
 		try {
-			let info = null;
-			if (typeof context?.session?.get === "function") {
-				try {
-					info = unwrapData(await context.session.get({ sessionID }));
-				} catch {
-					// Session deleted or not found -> stop recovering it.
-					store.sessions.delete(sessionID);
-					return;
-				}
-			}
+			const { exists, info } = await inspectSession(sessionID);
+			if (!exists) return;
 
 			if (info?.time?.archived != null) {
 				store.sessions.delete(sessionID);
@@ -262,21 +316,35 @@ export function createAutoFallbackController(context, options = {}) {
 			}
 			if (info?.outcome === "interrupted") {
 				state.userInterrupted = true;
+				state.pendingResumeAfterCompact = false;
 				return;
 			}
 			if (isSessionRunning(info)) {
+				armTimer(sessionID, state, deferBusyMs, { kind: "recover", needsCompact, reasonSummary }, () =>
+					executeRecovery(sessionID, { needsCompact, reasonSummary }),
+				);
 				return;
 			}
 
-			await maybeSwitchFallbackProvider(sessionID, info, state);
+			if (!needsCompact) {
+				await maybeSwitchFallbackProvider(sessionID, info, state);
+			}
 
 			if (needsCompact && typeof context?.session?.compact === "function") {
 				state.pendingResumeAfterCompact = true;
 				state.consecutive400s = 0;
-				await context.session.compact({ sessionID });
+				try {
+					await context.session.compact({ sessionID });
+				} catch (compactErr) {
+					state.pendingResumeAfterCompact = false;
+					throw compactErr;
+				}
+				// Watchdog: if compaction.ended/failed never arrives, verify & resume after compactWatchdogMs.
+				armTimer(sessionID, state, compactWatchdogMs, { kind: "post-compact" }, () => resumeAfterCompact(sessionID));
 				return;
 			}
 
+			state.pendingResumeAfterCompact = false;
 			const desc = `Auto-fallback retry #${state.attempts}${reasonSummary ? ` (${reasonSummary})` : ""}`;
 			if (typeof context?.session?.synthetic === "function") {
 				await context.session.synthetic({
@@ -296,7 +364,7 @@ export function createAutoFallbackController(context, options = {}) {
 				});
 			}
 		} catch (err) {
-			// If the recovery API call itself failed (e.g. transient server error), keep retrying forever!
+			logError(sessionID, "executeRecovery failed, rescheduling", err);
 			state.inFlight = false;
 			scheduleRecovery(sessionID, { error: err, forceCompact: needsCompact });
 			return;
@@ -312,7 +380,6 @@ export function createAutoFallbackController(context, options = {}) {
 
 		clearSessionTimer(state);
 		state.attempts += 1;
-		state.providerFailures += 1;
 		if (isGenericBadRequestError(error)) {
 			state.consecutive400s += 1;
 		} else {
@@ -320,24 +387,47 @@ export function createAutoFallbackController(context, options = {}) {
 		}
 
 		const needsCompact = forceCompact || isCompactionRequiredError(error, state.consecutive400s);
+		if (!needsCompact) {
+			state.providerFailures += 1;
+			state.pendingResumeAfterCompact = false;
+		}
+
 		const delayMs = computeDelay(state.attempts);
 		const reasonSummary = [error?.type, error?.status].filter(Boolean).join(" ").slice(0, 60);
 
-		state.ownerId = instanceId;
-		state.timer = setTimer(() => {
-			state.timer = null;
-			state.ownerId = null;
-			return executeRecovery(sessionID, { needsCompact, reasonSummary });
-		}, delayMs);
+		armTimer(sessionID, state, delayMs, { kind: "recover", needsCompact, reasonSummary }, () =>
+			executeRecovery(sessionID, { needsCompact, reasonSummary }),
+		);
 	}
 
 	async function resumeAfterCompact(sessionID) {
 		if (disposed || !sessionID) return;
 		const state = getSessionState(store, sessionID);
 		if (!state.pendingResumeAfterCompact || state.userInterrupted) return;
-		state.pendingResumeAfterCompact = false;
+		if (state.inFlight) {
+			armTimer(sessionID, state, deferBusyMs, { kind: "post-compact" }, () => resumeAfterCompact(sessionID));
+			return;
+		}
+		state.inFlight = true;
 
 		try {
+			const { exists, info } = await inspectSession(sessionID);
+			if (!exists) return;
+			if (info?.time?.archived != null) {
+				store.sessions.delete(sessionID);
+				return;
+			}
+			if (info?.outcome === "interrupted") {
+				state.userInterrupted = true;
+				state.pendingResumeAfterCompact = false;
+				return;
+			}
+			if (isSessionRunning(info)) {
+				armTimer(sessionID, state, deferBusyMs, { kind: "post-compact" }, () => resumeAfterCompact(sessionID));
+				return;
+			}
+
+			state.pendingResumeAfterCompact = false;
 			if (typeof context?.session?.synthetic === "function") {
 				await context.session.synthetic({
 					sessionID,
@@ -352,8 +442,19 @@ export function createAutoFallbackController(context, options = {}) {
 				});
 			}
 		} catch (err) {
+			logError(sessionID, "resumeAfterCompact failed, rescheduling", err);
+			state.inFlight = false;
 			scheduleRecovery(sessionID, { error: err, forceCompact: false });
+			return;
+		} finally {
+			state.inFlight = false;
 		}
+	}
+
+	function dedupKeyForEvent(event, type, sessionID) {
+		if (typeof event.id === "string" && event.id) return `id:${event.id}`;
+		const stamp = event.created ?? event.data?.time?.created ?? event.data?.assistantMessageID ?? "";
+		return stamp !== "" ? `fp:${type}:${sessionID}:${stamp}` : null;
 	}
 
 	async function handleEvent(event) {
@@ -366,10 +467,11 @@ export function createAutoFallbackController(context, options = {}) {
 		const eventDir = normalizeDir(event.location?.directory);
 		if (myDir && eventDir && myDir !== eventDir) return;
 
-		// Process-wide event deduplication when event.id is present.
-		if (typeof event.id === "string" && event.id) {
-			if (store.seenEvents.has(event.id)) return;
-			store.seenEvents.add(event.id);
+		// Process-wide event deduplication across multi-directory instances.
+		const dedupKey = dedupKeyForEvent(event, type, sessionID);
+		if (dedupKey) {
+			if (store.seenEvents.has(dedupKey)) return;
+			store.seenEvents.add(dedupKey);
 			if (store.seenEvents.size > 2000) {
 				const oldest = store.seenEvents.values().next().value;
 				if (oldest !== undefined) store.seenEvents.delete(oldest);
@@ -388,11 +490,9 @@ export function createAutoFallbackController(context, options = {}) {
 				clearSessionTimer(state);
 				state.userInterrupted = false;
 				if (state.pendingResumeAfterCompact) {
-					await resumeAfterCompact(sessionID);
+					armTimer(sessionID, state, 1200, { kind: "post-compact" }, () => resumeAfterCompact(sessionID));
 				} else {
-					state.attempts = 0;
-					state.providerFailures = 0;
-					state.consecutive400s = 0;
+					store.sessions.delete(sessionID);
 				}
 				break;
 			}
@@ -406,25 +506,12 @@ export function createAutoFallbackController(context, options = {}) {
 				break;
 			}
 			case "session.execution.failed": {
-				const error = event.data?.error;
-				if (error?.type === "aborted") {
-					clearSessionTimer(state);
-					state.userInterrupted = true;
-					return;
-				}
-				scheduleRecovery(sessionID, { error, forceCompact: false });
+				scheduleRecovery(sessionID, { error: event.data?.error, forceCompact: false });
 				break;
 			}
 			case "session.compaction.ended": {
 				if (state.pendingResumeAfterCompact && !state.userInterrupted) {
-					// Short grace delay to let OpenCode finish settling after compaction before resuming.
-					clearSessionTimer(state);
-					state.ownerId = instanceId;
-					state.timer = setTimer(() => {
-						state.timer = null;
-						state.ownerId = null;
-						return resumeAfterCompact(sessionID);
-					}, 1200);
+					armTimer(sessionID, state, 1200, { kind: "post-compact" }, () => resumeAfterCompact(sessionID));
 				}
 				break;
 			}
@@ -444,16 +531,52 @@ export function createAutoFallbackController(context, options = {}) {
 		}
 	}
 
+	function adoptAction(sessionID, action) {
+		if (disposed || !action) return;
+		const state = store.sessions.get(sessionID);
+		if (!state || state.userInterrupted) return;
+		if (action.kind === "post-compact") {
+			armTimer(sessionID, state, 1200, action, () => resumeAfterCompact(sessionID));
+		} else if (action.kind === "recover") {
+			armTimer(sessionID, state, computeDelay(Math.max(1, state.attempts)), action, () =>
+				executeRecovery(sessionID, { needsCompact: action.needsCompact, reasonSummary: action.reasonSummary }),
+			);
+		}
+	}
+
 	function dispose() {
 		disposed = true;
-		for (const state of store.sessions.values()) {
+		store.controllers.delete(instanceId);
+		const survivor = store.controllers.values().next().value;
+		for (const [sessionID, state] of store.sessions.entries()) {
 			if (state.ownerId === instanceId) {
+				const pending = state.pendingAction;
 				clearSessionTimer(state);
+				if (survivor && pending) {
+					survivor.adoptAction(sessionID, pending);
+				}
 			}
 		}
 	}
 
-	return { handleEvent, dispose, store };
+	const controller = { handleEvent, dispose, adoptAction, store };
+	store.controllers.set(instanceId, controller);
+	return controller;
+}
+
+function sleepAbortable(ms, signal) {
+	return new Promise((resolve) => {
+		if (signal?.aborted) return resolve();
+		const onAbort = () => {
+			clearTimeout(t);
+			resolve();
+		};
+		const t = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
 }
 
 export default {
@@ -463,19 +586,31 @@ export default {
 		const controller = createAutoFallbackController(context);
 		const abortController = new AbortController();
 
-		const stream = context.event.subscribe({
-			types: SUBSCRIBED_EVENTS,
-			signal: abortController.signal,
-		});
-
 		void (async () => {
-			try {
-				for await (const event of stream) {
+			let reconnectAttempt = 0;
+			while (!abortController.signal.aborted) {
+				try {
+					const stream = context.event.subscribe({
+						types: SUBSCRIBED_EVENTS,
+						signal: abortController.signal,
+					});
+					reconnectAttempt = 0;
+					for await (const event of stream) {
+						if (abortController.signal.aborted) break;
+						try {
+							await controller.handleEvent(event);
+						} catch (evtErr) {
+							console.error("[auto-fallback] handleEvent error", evtErr);
+						}
+					}
+				} catch (streamErr) {
 					if (abortController.signal.aborted) break;
-					await controller.handleEvent(event);
+					console.error("[auto-fallback] event stream error, reconnecting", streamErr);
 				}
-			} catch {
-				// Ignore abort/shutdown errors.
+				if (abortController.signal.aborted) break;
+				const idx = Math.min(STREAM_RECONNECT_MS.length - 1, reconnectAttempt);
+				reconnectAttempt += 1;
+				await sleepAbortable(STREAM_RECONNECT_MS[idx], abortController.signal);
 			}
 		})();
 

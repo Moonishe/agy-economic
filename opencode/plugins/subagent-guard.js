@@ -172,7 +172,11 @@ function onSessionContext(ctx) {
 		if (!tool || typeof tool !== "object") continue;
 		const res = sanitizeToolDefinition(tool);
 		if (res.changed) {
-			Object.assign(tool, res.tool);
+			try {
+				ctx.tools[name] = res.tool;
+			} catch {
+				// Ignore if ctx.tools is non-writable/frozen.
+			}
 		}
 	}
 }
